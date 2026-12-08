@@ -20,6 +20,7 @@ internal sealed class Widget : Decorator, IDisposable {
     [StructLayout(LayoutKind.Sequential)] struct POINT {public int X,Y;}
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr w,out RECT r);
     [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr w,ref POINT p);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr w,ref POINT p);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     delegate bool EnumWindowCallback(IntPtr window,IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowCallback callback,IntPtr data);
@@ -134,6 +135,7 @@ internal sealed class Widget : Decorator, IDisposable {
     Size placedClient;
     Matrix placedScale;
     Point placedAt;
+    POINT placedHostOrigin;
     double placedZoom;
     int generation;
     bool approvalPending,checkingApproval,approvalNotified;
@@ -1458,8 +1460,8 @@ internal sealed class Widget : Decorator, IDisposable {
     internal void Attach(IntPtr parent,int verifiedPid=0) {
         if(surface!=null)surface.Dispose();
         var parameters=new HwndSourceParameters("额度小人"){
-            ParentWindow=parent,WindowStyle=0x40000000, // WS_CHILD, initially hidden.
-            ExtendedWindowStyle=0x08000000,UsesPerPixelTransparency=true,
+            ParentWindow=parent,WindowStyle=unchecked((int)0x80000000), // WS_POPUP, initially hidden.
+            ExtendedWindowStyle=0x08000080,UsesPerPixelTransparency=true, // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
             AcquireHwndFocusInMenuMode=false,HwndSourceHook=KeepHostActive
         };
         parameters.SetPosition(0,0);parameters.SetSize(1,1);
@@ -1511,6 +1513,8 @@ internal sealed class Widget : Decorator, IDisposable {
     void Place(bool force) {
         Size client;Matrix scale;
         if(!Metrics(out client,out scale)){HideChild();return;}
+        var hostOrigin=new POINT();
+        if(!ClientToScreen(host,ref hostOrigin)){HideChild();return;}
         if(shown && !IsWindowVisible(surface.Handle))force=true;
         if(!IsWindowEnabled(surface.Handle))EnableWindow(surface.Handle,true);
         double zoom=Math.Min(zoomSlider.Value/100.0,Math.Min(client.Width/130,client.Height/128));
@@ -1521,9 +1525,8 @@ internal sealed class Widget : Decorator, IDisposable {
             // Flush-lock bottom edge at 0px in Mini Peek mode so the flat cropped edge has zero gap.
             mascotAt=new Point(mascotAt.X,Math.Max(0,client.Height-mascot.Height));
         }
-        if(shown && !force && client==placedClient && scale==placedScale && zoom==placedZoom && mascotAt==placedAt){
-            if(HasVisibleSiblingAbove(surface.Handle))
-                SetWindowPos(surface.Handle,IntPtr.Zero,0,0,0,0,0x0013); // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        if(shown && !force && client==placedClient && scale==placedScale && zoom==placedZoom && mascotAt==placedAt
+            && hostOrigin.X==placedHostOrigin.X && hostOrigin.Y==placedHostOrigin.Y){
             return;
         }
         button.Width=mascot.Width;button.Height=mascot.Height;
@@ -1556,16 +1559,14 @@ internal sealed class Widget : Decorator, IDisposable {
         double pillX=Math.Max(2,Math.Min(Math.Max(2,bounds.Width-74*pillZoom),rawPillX));
         double pillY=mascotAt.Y-bounds.Y+mascot.Height-30*zoom;
         Canvas.SetLeft(miniQuotaPill,pillX);Canvas.SetTop(miniQuotaPill,Math.Max(2,pillY));
-        int x=(int)Math.Round(bounds.X*scale.M11),y=(int)Math.Round(bounds.Y*scale.M22);
+        int x=hostOrigin.X+(int)Math.Round(bounds.X*scale.M11),y=hostOrigin.Y+(int)Math.Round(bounds.Y*scale.M22);
         int w=(int)Math.Ceiling(bounds.Width*scale.M11),h=(int)Math.Ceiling(bounds.Height*scale.M22);
         if(!shown || force || x!=lastX || y!=lastY || w!=lastWidth || h!=lastHeight){
             if(!SetWindowPos(surface.Handle,IntPtr.Zero,x,y,w,h,0x0050)){placedZoom=0;return;} // SWP_NOACTIVATE | SWP_SHOWWINDOW
             shown=true;
             lastX=x;lastY=y;lastWidth=w;lastHeight=h;
-        }else if(HasVisibleSiblingAbove(surface.Handle)){
-            SetWindowPos(surface.Handle,IntPtr.Zero,0,0,0,0,0x0013);
         }
-        placedClient=client;placedScale=scale;placedAt=mascotAt;placedZoom=zoom;
+        placedClient=client;placedScale=scale;placedAt=mascotAt;placedHostOrigin=hostOrigin;placedZoom=zoom;
         if(miniCollapsedVisual)UpdateMiniPeekVisual(false);
     }
     TimeSpan nextDiscovery;
@@ -1628,7 +1629,7 @@ internal sealed class Widget : Decorator, IDisposable {
             HideChild();
             return;
         }
-        bool brokenSurface=surface==null || surface.IsDisposed || !IsWindow(surface.Handle) || GetParent(surface.Handle)!=target;
+        bool brokenSurface=surface==null || surface.IsDisposed || !IsWindow(surface.Handle) || GetWindow(surface.Handle,4)!=target;
         bool refreshSurface=reattachNeeded && !pressed && !sizeMenu.IsOpen && quoteEditor==null && soundEditor==null && usageWindow==null && settingsWindow==null;
         if(refreshSurface)reattachNeeded=false;
         bool sameHost=target==host && pid==hostPid;
