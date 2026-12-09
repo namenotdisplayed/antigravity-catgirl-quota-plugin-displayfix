@@ -12,8 +12,14 @@ internal sealed class ModelSelectorEvents {
 
     internal static string ModelName(string label){
         const string prefix="Select model, current:";
-        return label!=null && label.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)
-            ?label.Substring(prefix.Length).Trim():null;
+        if(label==null || !label.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))return null;
+        string rest=label.Substring(prefix.Length).Trim();
+        int note=rest.IndexOf(". ",StringComparison.Ordinal);
+        if(note<0)note=rest.IndexOf(".\n",StringComparison.Ordinal);
+        if(note<0)note=rest.IndexOf(".\r",StringComparison.Ordinal);
+        if(note<0)note=rest.IndexOf("。",StringComparison.Ordinal);
+        if(note>=0)rest=rest.Substring(0,note).Trim();
+        return rest;
     }
     internal Task Watch(IntPtr window,Action<string> changed){
         changes=changes.ContinueWith(previous=>{

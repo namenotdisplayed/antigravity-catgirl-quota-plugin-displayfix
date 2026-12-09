@@ -2,7 +2,9 @@
 
 **Antigravity Catgirl Quota Plugin** · Windows x64
 
-> **Display Fix 分支说明**：本仓库基于原版 [MC-10086/antigravity-catgirl-quota-plugin](https://github.com/MC-10086/antigravity-catgirl-quota-plugin) 修复了部分 Windows 10/11 及显卡环境下「右键菜单可弹出但猫猫立绘不可见」的问题。原版使用 `WS_CHILD` 透明子窗口挂载到 `Antigravity`（`Chrome_WidgetWin_1`），在部分设备上会被 Chromium DirectComposition（`Intermediate D3D Window`）遮挡；本分支将挂载窗口改为由宿主 `Owner` 拥有的顶层透明浮窗（`WS_POPUP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`），并通过 `ClientToScreen` 与 `GW_OWNER` 同步跟随宿主位置与状态，已重新编译预置 `scripts/QuotaBuddy.exe`。
+> **Display Fix 分支说明**：本仓库基于原版 [MC-10086/antigravity-catgirl-quota-plugin](https://github.com/MC-10086/antigravity-catgirl-quota-plugin) 修复了两个桌面端兼容问题，已重新编译预置 `scripts/QuotaBuddy.exe`：
+> 1. **修复立绘被遮挡**：部分 Windows 10/11 及显卡环境下「右键菜单可弹出但猫猫立绘不可见」。原版使用 `WS_CHILD` 透明子窗口挂载到 `Antigravity`（`Chrome_WidgetWin_1`），会被 Chromium DirectComposition（`Intermediate D3D Window`）遮挡；本分支改为由宿主 `Owner` 拥有的顶层透明浮窗（`WS_POPUP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`），并通过 `ClientToScreen` 与 `GW_OWNER` 同步跟随宿主位置与状态。
+> 2. **修复发送消息后立绘回退默认角色**：在 Antigravity 对话进行中，模型按钮的 UIA 名称会附带 `. Applies to /btw and messages sent after this turn` 提示后缀，导致模型名匹配失败并短暂回退为默认 Gemini 形象；现已在 [src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs) 中剥离该后缀。
 
 一只住在 Google Antigravity 桌面窗口边缘的猫猫。点它就能在气泡中查看套餐的五小时和每周剩余额度（支持开关显示 Claude / GPT 等全部模型分组）、单轮对话消耗与重置倒计时，右键可打开「用量账本与趋势」查看近 7 天消耗柱状图与模型耗额排行；支持**底边猫耳迷你探头模式**、**零门槛自定义 PNG 皮肤包（自动 Alpha 裁切）**、**多会话并发感知与待审批窗口一键切窗**以及**统一深浅设置中心**；拖动换边支持二维纸片翻转动画，AI 干活时轻轻呼吸陪伴，需要审批或额度满血回满时在 Windows 右下角弹出原生通知，还支持 Agent 通过 MCP 主动让猫猫报喜或读取余额。
 
