@@ -19,6 +19,11 @@ internal sealed class ModelSelectorEvents {
         if(note<0)note=rest.IndexOf(".\r",StringComparison.Ordinal);
         if(note<0)note=rest.IndexOf("。",StringComparison.Ordinal);
         if(note>=0)rest=rest.Substring(0,note).Trim();
+        const string orchestrator="Orchestrator";
+        if(rest.StartsWith(orchestrator,StringComparison.OrdinalIgnoreCase)
+            && rest.Length>orchestrator.Length && !char.IsLetterOrDigit(rest[orchestrator.Length])){
+            rest=rest.Substring(orchestrator.Length).TrimStart(':','-',' ');
+        }
         return rest;
     }
     internal Task Watch(IntPtr window,Action<string> changed){
