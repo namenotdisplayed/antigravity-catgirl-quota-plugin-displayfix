@@ -437,8 +437,8 @@ internal sealed class Widget : Decorator, IDisposable {
                 dc.DrawGeometry(starBrush,null,star);
             }else{
                 string file=name=="Gemini"?null:(name.ToLowerInvariant()+".png");
-                string bgHex=name=="Gemini"?"#E6F1FF":name=="Hydrogen"?"#FFFBE4":name=="Carbon"?"#EEEEF8":"#F1E7FF";
-                string ringHex=name=="Gemini"?"#5AA9FF":name=="Hydrogen"?"#FFB84D":name=="Carbon"?"#9DA3C8":"#9D6BFF";
+                string bgHex=name=="Gemini"?"#E6F1FF":name=="Hydrogen"?"#FFFBE4":name=="Carbon"?"#EEEEF8":name=="Claude"?"#FFF4E6":"#F1E7FF";
+                string ringHex=name=="Gemini"?"#5AA9FF":name=="Hydrogen"?"#FFB84D":name=="Carbon"?"#9DA3C8":name=="Claude"?"#F2994A":"#9D6BFF";
                 BitmapSource src=defaultSheet;
                 if(file!=null){
                     try{
@@ -459,11 +459,17 @@ internal sealed class Widget : Decorator, IDisposable {
                 dc.DrawEllipse(bg,null,new Point(c,c),r,r);
                 if(src!=null){
                     dc.PushClip(new EllipseGeometry(new Point(c,c),r-0.4,r-0.4));
-                    double scale=(r*2.45)/560.0;
-                    double fx=c-865.0*scale,fy=c-825.0*scale;
-                    double drawW=1254.0*scale;
-                    double drawH=src.PixelWidth>0?drawW*src.PixelHeight/src.PixelWidth:drawW;
-                    dc.DrawImage(src,new Rect(fx,fy,drawW,drawH));
+                    if(name=="Claude"){
+                        double drawW=r*2.4;
+                        double drawH=src.PixelWidth>0?drawW*src.PixelHeight/src.PixelWidth:drawW;
+                        dc.DrawImage(src,new Rect(c-drawW/2,c-drawH*0.42,drawW,drawH));
+                    }else{
+                        double scale=(r*2.45)/560.0;
+                        double fx=c-865.0*scale,fy=c-825.0*scale;
+                        double drawW=1254.0*scale;
+                        double drawH=src.PixelWidth>0?drawW*src.PixelHeight/src.PixelWidth:drawW;
+                        dc.DrawImage(src,new Rect(fx,fy,drawW,drawH));
+                    }
                     dc.Pop();
                 }
                 var ring=new Pen(new SolidColorBrush((Color)ColorConverter.ConvertFromString(ringHex)),1.3);ring.Freeze();
@@ -512,7 +518,7 @@ internal sealed class Widget : Decorator, IDisposable {
         appearanceMenu.Items.Clear();
         Style itemStyle=sizeMenu.Resources.Contains("WidgetItem")?(Style)sizeMenu.Resources["WidgetItem"]:null;
         Style sepStyle=sizeMenu.Resources.Contains("WidgetSeparator")?(Style)sizeMenu.Resources["WidgetSeparator"]:null;
-        foreach(string name in new string[]{null,"Gemini","Hydrogen","Carbon","Argon"}){
+        foreach(string name in new string[]{null,"Gemini","Hydrogen","Carbon","Argon","Claude"}){
             var item=new MenuItem{Header=name??"跟随模型",Tag=name,IsCheckable=true,IsChecked=Equals(pinnedName,name),
                 Icon=BuildCachedAppearanceIcon(name)};
             if(itemStyle!=null)item.Style=itemStyle;

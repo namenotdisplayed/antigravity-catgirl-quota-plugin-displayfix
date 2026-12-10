@@ -336,7 +336,7 @@ internal sealed class SettingsWindow : EditorWindow {
         skinListPanel.Children.Clear();
         string pinned=host.GetPinnedSkin!=null?host.GetPinnedSkin():null;
         AddSkinRow(null,"跟随当前对话模型","内置 · 自动切换 Gemini / Hydrogen / Carbon / Argon",pinned==null,false,null);
-        foreach(string name in new[]{"Gemini","Hydrogen","Carbon","Argon"}){
+        foreach(string name in new[]{"Gemini","Hydrogen","Carbon","Argon","Claude"}){
             AddSkinRow(name,name,"内置官方立绘",string.Equals(pinned,name,StringComparison.OrdinalIgnoreCase),false,null);
         }
         var customs=host.GetCustomSkins!=null?host.GetCustomSkins():new List<CustomSkinInfo>();

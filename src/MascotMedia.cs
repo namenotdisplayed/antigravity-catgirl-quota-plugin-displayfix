@@ -204,6 +204,8 @@ internal sealed class MascotMedia {
                 if(last>0 && EffortSuffix.IsMatch(name.Substring(last+1)))
                     models.TryGetValue(name.Substring(0,last),out profile);
             }
+            if(profile==null && name.IndexOf("Claude",StringComparison.OrdinalIgnoreCase)>=0)
+                models.TryGetValue("Claude",out profile);
         }
         return profile;
     }
