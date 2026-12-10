@@ -25,6 +25,8 @@ internal sealed class CustomSkinInfo {
 
 internal static class CustomSkins {
     const int MaxSourceBytes=20*1024*1024;
+    const int MaxSourceDimension=16384;
+    const long MaxSourcePixels=64L*1024*1024;
     const int MaxStoredDimension=512;
     static readonly Regex SafeIdPattern=new Regex(@"^[a-zA-Z0-9_-]{1,48}\z",RegexOptions.CultureInvariant);
     internal static readonly string DefaultFolder=Path.Combine(
@@ -40,23 +42,32 @@ internal static class CustomSkins {
         return true;
     }
 
-    static BitmapSource DecodeBitmap(string path,int maxDecodeWidth){
+    static BitmapSource DecodeBitmap(string path,int maxDecodeSide,out int origW,out int origH){
+        origW=0;origH=0;
         if(string.IsNullOrWhiteSpace(path) || !File.Exists(path))return null;
         try{
             var info=new FileInfo(path);
             if(info.Length<=0 || info.Length>MaxSourceBytes)return null;
-            if(maxDecodeWidth>0){
-                var img=new BitmapImage();
-                img.BeginInit();
-                img.CacheOption=BitmapCacheOption.OnLoad;
-                img.CreateOptions=BitmapCreateOptions.IgnoreColorProfile;
-                img.DecodePixelWidth=maxDecodeWidth;
-                img.UriSource=new Uri(Path.GetFullPath(path));
-                img.EndInit();
-                img.Freeze();
-                return img;
-            }
             using(var fs=File.OpenRead(path)){
+                var probe=BitmapDecoder.Create(fs,BitmapCreateOptions.DelayCreation|BitmapCreateOptions.IgnoreColorProfile,BitmapCacheOption.None);
+                if(probe.Frames==null || probe.Frames.Count==0)return null;
+                origW=probe.Frames[0].PixelWidth;
+                origH=probe.Frames[0].PixelHeight;
+                if(origW<=0 || origH<=0 || origW>MaxSourceDimension || origH>MaxSourceDimension || (long)origW*origH>MaxSourcePixels)return null;
+                int maxSide=Math.Max(origW,origH);
+                fs.Position=0;
+                if(maxDecodeSide>0 && maxSide>maxDecodeSide){
+                    var img=new BitmapImage();
+                    img.BeginInit();
+                    img.CacheOption=BitmapCacheOption.OnLoad;
+                    img.CreateOptions=BitmapCreateOptions.IgnoreColorProfile;
+                    if(origW>=origH)img.DecodePixelWidth=maxDecodeSide;
+                    else img.DecodePixelHeight=maxDecodeSide;
+                    img.StreamSource=fs;
+                    img.EndInit();
+                    img.Freeze();
+                    return img;
+                }
                 var dec=BitmapDecoder.Create(fs,BitmapCreateOptions.IgnoreColorProfile,BitmapCacheOption.OnLoad);
                 if(dec.Frames==null || dec.Frames.Count==0)return null;
                 var frame=dec.Frames[0];
@@ -65,6 +76,11 @@ internal static class CustomSkins {
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}catch(FormatException){}catch(NotSupportedException){}catch(OverflowException){}catch(ArgumentException){}
         return null;
+    }
+
+    static BitmapSource DecodeBitmap(string path,int maxDecodeSide){
+        int w,h;
+        return DecodeBitmap(path,maxDecodeSide,out w,out h);
     }
 
     static BitmapSource DownscaleIfNeeded(BitmapSource src,int maxDim){
@@ -134,11 +150,8 @@ internal static class CustomSkins {
 
     internal static BitmapSource LoadAndAutoCrop(string path,out int srcW,out int srcH,out Int32Rect cropRect){
         srcW=0;srcH=0;cropRect=Int32Rect.Empty;
-        var raw=DecodeBitmap(path,0);
-        if(raw==null || raw.PixelWidth<=0 || raw.PixelHeight<=0)return null;
-        srcW=raw.PixelWidth;
-        srcH=raw.PixelHeight;
-        var bounded=DownscaleIfNeeded(raw,MaxStoredDimension*2);
+        var bounded=DecodeBitmap(path,MaxStoredDimension*2,out srcW,out srcH);
+        if(bounded==null || bounded.PixelWidth<=0 || bounded.PixelHeight<=0)return null;
         return AutoCropAlpha(bounded,out cropRect);
     }
 
@@ -146,15 +159,13 @@ internal static class CustomSkins {
     // crops both with their union Alpha bounding box so pressing never shifts or scales the sprite.
     internal static bool LoadPairAligned(string idlePath,string pressedPath,out BitmapSource idleOut,out BitmapSource pressedOut,out int srcW,out int srcH,out Int32Rect cropOut){
         idleOut=null;pressedOut=null;srcW=0;srcH=0;cropOut=Int32Rect.Empty;
-        var rawIdle=DecodeBitmap(idlePath,0);
-        if(rawIdle==null || rawIdle.PixelWidth<=0 || rawIdle.PixelHeight<=0)return false;
-        srcW=rawIdle.PixelWidth;srcH=rawIdle.PixelHeight;
-        var boundedIdle=DownscaleIfNeeded(rawIdle,MaxStoredDimension*2);
+        var boundedIdle=DecodeBitmap(idlePath,MaxStoredDimension*2,out srcW,out srcH);
+        if(boundedIdle==null || boundedIdle.PixelWidth<=0 || boundedIdle.PixelHeight<=0)return false;
         var idleRect=FindAlphaBounds(boundedIdle);
 
-        BitmapSource rawPressed=string.IsNullOrWhiteSpace(pressedPath)?null:DecodeBitmap(pressedPath,0);
-        if(rawPressed!=null && rawPressed.PixelWidth>0 && rawPressed.PixelHeight>0){
-            var boundedPressed=DownscaleIfNeeded(rawPressed,MaxStoredDimension*2);
+        int pw,ph;
+        BitmapSource boundedPressed=string.IsNullOrWhiteSpace(pressedPath)?null:DecodeBitmap(pressedPath,MaxStoredDimension*2,out pw,out ph);
+        if(boundedPressed!=null && boundedPressed.PixelWidth>0 && boundedPressed.PixelHeight>0){
             var pressedRect=FindAlphaBounds(boundedPressed);
             if(boundedIdle.PixelWidth==boundedPressed.PixelWidth && boundedIdle.PixelHeight==boundedPressed.PixelHeight){
                 var shared=UnionRect(idleRect,pressedRect);

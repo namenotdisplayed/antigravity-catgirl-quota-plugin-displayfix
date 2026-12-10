@@ -12,6 +12,17 @@ using System.Web.Script.Serialization;
 
 internal static class Quota {
     const string Endpoint="/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
+    const string GetConversationEndpoint="/product.v1.ConversationService/GetConversation";
+    internal enum ConversationRunState { Unknown, Running, Idle, CanceledOrMissing }
+    internal sealed class ConversationInfo {
+        internal ConversationRunState RunState;
+        internal bool IsSubagent;
+        internal Guid RootConversationId;
+    }
+    static readonly object EndpointCacheLock=new object();
+    static int cachedSession=-1,cachedPort,cachedServerPid;
+    static string cachedAuth;
+    static DateTime cachedAtUtc;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
     [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool sort,int family,int tableClass,uint reserved);
 
@@ -201,7 +212,7 @@ internal static class Quota {
             return "后台额度服务暂时不可用。";
         }catch(IOException){
             if(deadline.IsCancellationRequested)return "额度查询超时。";
-            throw;
+            return "后台额度服务暂时不可用。";
         }
     }
     internal static Balance Read(IntPtr window) { return Read(window,false); }
@@ -217,11 +228,18 @@ internal static class Quota {
         int pid;GetWindowThreadProcessId(window,out pid);
         if(pid<=0)return "未找到反重力主窗口。";
         string expected;int session;
-        using(var host=Process.GetProcessById(pid)){
-            if(!host.ProcessName.Equals("Antigravity",StringComparison.OrdinalIgnoreCase))return "未找到反重力主窗口。";
-            expected=Path.Combine(Path.GetDirectoryName(host.MainModule.FileName),@"resources\bin\language_server.exe");
-            session=host.SessionId;
-        }
+        try{
+            using(var host=Process.GetProcessById(pid)){
+                if(!host.ProcessName.Equals("Antigravity",StringComparison.OrdinalIgnoreCase))return "未找到反重力主窗口。";
+                string exe=host.MainModule.FileName;
+                if(string.IsNullOrEmpty(exe))return "未找到反重力主窗口。";
+                expected=Path.Combine(Path.GetDirectoryName(exe),@"resources\bin\language_server.exe");
+                session=host.SessionId;
+            }
+        }catch(ArgumentException){return "未找到反重力主窗口。";}
+        catch(InvalidOperationException){return "未找到反重力主窗口。";}
+        catch(System.ComponentModel.Win32Exception){return "无法读取反重力进程信息。";}
+        catch(UnauthorizedAccessException){return "无法读取反重力进程信息。";}
         return ReadFromServer(expected,session,timeout,(json,serverPid)=>parse(json));
     }
     static bool TryFindSessionServer(int session,out string expected,out int activePort,out int activeServer,out string auth,out string error) {
@@ -280,6 +298,112 @@ internal static class Quota {
             }catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}catch(UnauthorizedAccessException){}
         }
         return found;
+    }
+    internal static ConversationInfo ParseConversationInfo(string json,Guid conversationId){
+        var info=new ConversationInfo();
+        if(string.IsNullOrWhiteSpace(json))return info;
+        try{
+            var root=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(json);
+            var conv=Get(root,"conversation") as IDictionary<string,object>;
+            var state=Get(root,"state") as IDictionary<string,object>;
+            if(state==null && conv!=null)state=Get(conv,"state") as IDictionary<string,object>;
+            string run=Text(state,"runState");
+            if(!string.IsNullOrWhiteSpace(run)){
+                if(run.Equals("RUN_STATE_RUNNING",StringComparison.OrdinalIgnoreCase))info.RunState=ConversationRunState.Running;
+                else if(run.Equals("RUN_STATE_IDLE",StringComparison.OrdinalIgnoreCase))info.RunState=ConversationRunState.Idle;
+                else if(run.Equals("RUN_STATE_CANCELLING",StringComparison.OrdinalIgnoreCase) ||
+                        run.Equals("RUN_STATE_CANCELLED",StringComparison.OrdinalIgnoreCase) ||
+                        run.Equals("RUN_STATE_CANCELED",StringComparison.OrdinalIgnoreCase))
+                    info.RunState=ConversationRunState.CanceledOrMissing;
+            }
+            var metadata=Get(root,"metadata") as IDictionary<string,object>;
+            if(metadata==null && conv!=null)metadata=Get(conv,"metadata") as IDictionary<string,object>;
+            if(metadata!=null){
+                string parentRaw=Text(metadata,"parentConversationId");
+                string rootRaw=Text(metadata,"rootConversationId");
+                Guid parsedParent=Guid.Empty,parsedRoot=Guid.Empty;
+                bool hasParentGuid=!string.IsNullOrWhiteSpace(parentRaw) && Guid.TryParse(parentRaw,out parsedParent);
+                bool hasValidParent=(hasParentGuid && parsedParent!=Guid.Empty && parsedParent!=conversationId) ||
+                    (!hasParentGuid && !string.IsNullOrWhiteSpace(parentRaw));
+                if(!string.IsNullOrWhiteSpace(rootRaw))Guid.TryParse(rootRaw,out parsedRoot);
+                if(parsedRoot==Guid.Empty && hasParentGuid && parsedParent!=Guid.Empty)parsedRoot=parsedParent;
+                info.RootConversationId=parsedRoot;
+                if(hasValidParent ||
+                   (parsedRoot!=Guid.Empty && conversationId!=Guid.Empty && parsedRoot!=conversationId)){
+                    info.IsSubagent=true;
+                }
+            }
+        }catch(ArgumentException){}catch(InvalidOperationException){}
+        return info;
+    }
+    internal static ConversationRunState ParseConversationRunState(string json){
+        return ParseConversationInfo(json,Guid.Empty).RunState;
+    }
+    static bool TryGetCachedServer(int session,bool allowCache,out int port,out int server,out string auth,out bool fromCache){
+        port=0;server=0;auth=null;fromCache=false;
+        if(allowCache){
+            lock(EndpointCacheLock){
+                if(cachedSession==session && cachedPort>0 && !string.IsNullOrEmpty(cachedAuth) &&
+                   DateTime.UtcNow-cachedAtUtc<TimeSpan.FromSeconds(20)){
+                    port=cachedPort;server=cachedServerPid;auth=cachedAuth;fromCache=true;
+                    return true;
+                }
+            }
+        }
+        string expected,error;
+        if(!TryFindSessionServer(session,out expected,out port,out server,out auth,out error))return false;
+        lock(EndpointCacheLock){
+            cachedSession=session;cachedPort=port;cachedServerPid=server;cachedAuth=auth;cachedAtUtc=DateTime.UtcNow;
+        }
+        return true;
+    }
+    static void ClearServerCache(){
+        lock(EndpointCacheLock){cachedPort=0;cachedAuth=null;cachedAtUtc=DateTime.MinValue;}
+    }
+    internal static ConversationInfo QueryConversationInfo(int session,Guid conversationId,int timeout=800){
+        for(int attempt=0;attempt<2;attempt++){
+            int port,server;string auth;bool fromCache;
+            if(!TryGetCachedServer(session,attempt==0,out port,out server,out auth,out fromCache))return new ConversationInfo();
+            var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+port+GetConversationEndpoint);
+            req.Method="POST";req.Proxy=null;req.AllowAutoRedirect=false;req.KeepAlive=false;
+            req.ServicePoint.Expect100Continue=false;
+            req.Timeout=timeout;req.ReadWriteTimeout=timeout;req.ContentType="application/json";
+            req.Headers["Connect-Protocol-Version"]="1";
+            req.Headers["x-antigravity-csrf-token"]=auth;
+            var body=Encoding.UTF8.GetBytes("{\"conversationId\":\""+conversationId.ToString("D")+"\"}");
+            req.ContentLength=body.Length;
+            using(var deadline=new System.Threading.CancellationTokenSource(timeout))
+            using(deadline.Token.Register(req.Abort))
+            try{
+                using(var stream=req.GetRequestStream())stream.Write(body,0,body.Length);
+                using(var response=(HttpWebResponse)req.GetResponse()){
+                    if((int)response.StatusCode>=300)return new ConversationInfo();
+                    return ParseConversationInfo(ReadBody(response),conversationId);
+                }
+            }catch(WebException e){
+                using(var response=e.Response as HttpWebResponse){
+                    if(response!=null){
+                        if(response.StatusCode==HttpStatusCode.NotFound)return new ConversationInfo{RunState=ConversationRunState.CanceledOrMissing};
+                        if(response.StatusCode==HttpStatusCode.Unauthorized || response.StatusCode==HttpStatusCode.Forbidden){
+                            ClearServerCache();
+                            if(attempt==0 && fromCache)continue;
+                            return new ConversationInfo();
+                        }
+                        return new ConversationInfo();
+                    }
+                }
+                ClearServerCache();
+                if(attempt==0 && fromCache)continue;
+                return new ConversationInfo();
+            }catch(Exception){
+                ClearServerCache();
+                return new ConversationInfo();
+            }
+        }
+        return new ConversationInfo();
+    }
+    internal static ConversationRunState QueryConversationState(int session,Guid conversationId,int timeout=800){
+        return QueryConversationInfo(session,conversationId,timeout).RunState;
     }
     internal static string ReadForSession(int session,int timeout,Func<string,int,string> parse) {
         string expected,auth,error;int port,server;

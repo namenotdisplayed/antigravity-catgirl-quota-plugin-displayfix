@@ -9,12 +9,13 @@ using Microsoft.Win32;
 using Windows.Data.Xml.Dom;
 using Windows.UI.Notifications;
 
-internal enum ChimeKind { Approval, Refill, Mascot }
+internal enum ChimeKind { Approval, Refill, Mascot, WeeklyReset }
 
 internal sealed class AlertSettings {
     internal static readonly string DefaultPath=Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"QuotaBuddy","alerts.txt");
     internal bool RefillToast=true;
+    internal bool WeeklyResetAlert=true;
     internal bool ApprovalAlert=true;
     internal bool WorkingPulse=true;
     internal bool ShowAllModels=false;
@@ -32,6 +33,7 @@ internal sealed class AlertSettings {
                 string val=raw.Substring(eq+1).Trim();
                 bool enabled=val!="0" && !val.Equals("false",StringComparison.OrdinalIgnoreCase);
                 if(key.Equals("refillToast",StringComparison.OrdinalIgnoreCase))settings.RefillToast=enabled;
+                else if(key.Equals("weeklyResetAlert",StringComparison.OrdinalIgnoreCase))settings.WeeklyResetAlert=enabled;
                 else if(key.Equals("approvalAlert",StringComparison.OrdinalIgnoreCase))settings.ApprovalAlert=enabled;
                 else if(key.Equals("workingPulse",StringComparison.OrdinalIgnoreCase))settings.WorkingPulse=enabled;
                 else if(key.Equals("showAllModels",StringComparison.OrdinalIgnoreCase))settings.ShowAllModels=enabled;
@@ -44,8 +46,8 @@ internal sealed class AlertSettings {
 
     internal void Save(string path){
         if(string.IsNullOrEmpty(path))return;
-        string content=string.Format("refillToast={0}\r\napprovalAlert={1}\r\nworkingPulse={2}\r\nshowAllModels={3}\r\nminiPeek={4}\r\nmultiSession={5}\r\n",
-            RefillToast?1:0,ApprovalAlert?1:0,WorkingPulse?1:0,ShowAllModels?1:0,MiniPeek?1:0,MultiSession?1:0);
+        string content=string.Format("refillToast={0}\r\nweeklyResetAlert={1}\r\napprovalAlert={2}\r\nworkingPulse={3}\r\nshowAllModels={4}\r\nminiPeek={5}\r\nmultiSession={6}\r\n",
+            RefillToast?1:0,WeeklyResetAlert?1:0,ApprovalAlert?1:0,WorkingPulse?1:0,ShowAllModels?1:0,MiniPeek?1:0,MultiSession?1:0);
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try{
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -64,6 +66,8 @@ internal static class DesktopAlert {
     static readonly object ChimePlayLock=new object();
     static readonly Dictionary<ChimeKind,byte[]> ChimeCache=new Dictionary<ChimeKind,byte[]>();
     static readonly object RegLock=new object();
+    static readonly object ActiveToastsLock=new object();
+    static readonly List<ToastNotification> ActiveToasts=new List<ToastNotification>();
     static string registeredIcon;
 
     // Unit tests can install sinks so assertions verify alerts without popping real desktop toasts or audio.
@@ -152,6 +156,7 @@ internal static class DesktopAlert {
         EnsureRegistered(iconPath);
         string xml=BuildToastXml(title,body,iconPath,silent);
         foreach(string appId in new[]{AppId,FallbackAppId}){
+            ToastNotification addedToast=null;
             try{
                 var doc=new XmlDocument();
                 doc.LoadXml(xml);
@@ -161,13 +166,28 @@ internal static class DesktopAlert {
                     toast.Group="QuotaBuddy";
                 }
                 if(onActivated!=null){
+                    Action release=()=>{
+                        lock(ActiveToastsLock){ActiveToasts.Remove(toast);}
+                    };
                     toast.Activated+=(sender,args)=>{
+                        release();
                         try{onActivated();}catch(Exception){}
                     };
+                    toast.Dismissed+=(sender,args)=>release();
+                    toast.Failed+=(sender,args)=>release();
+                    lock(ActiveToastsLock){
+                        if(ActiveToasts.Count>=8)ActiveToasts.RemoveAt(0);
+                        ActiveToasts.Add(toast);
+                        addedToast=toast;
+                    }
                 }
                 ToastNotificationManager.CreateToastNotifier(appId).Show(toast);
                 return true;
-            }catch(Exception){}
+            }catch(Exception){
+                if(addedToast!=null){
+                    lock(ActiveToastsLock){ActiveToasts.Remove(addedToast);}
+                }
+            }
         }
         return false;
     }
@@ -179,7 +199,11 @@ internal static class DesktopAlert {
         double[] freqs;
         int[] durationsMs;
         double gain;
-        if(kind==ChimeKind.Refill){
+        if(kind==ChimeKind.WeeklyReset){
+            freqs=new[]{523.25,659.25,783.99,1046.50};
+            durationsMs=new[]{65,65,75,230};
+            gain=0.23;
+        }else if(kind==ChimeKind.Refill){
             freqs=new[]{523.25,659.25,1046.50};
             durationsMs=new[]{75,75,210};
             gain=0.22;

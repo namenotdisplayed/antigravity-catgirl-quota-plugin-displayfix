@@ -74,13 +74,23 @@ class Regression {
         var sample=TurnUsage.Parse(response,42);
         Check(sample.Buckets.Select(b=>b.Id).SequenceEqual(new[]{"gemini-weekly","extra"}),"hidden buckets excluded from turn consumption");
         var list=BalanceCard.Build(cardGroups);
-        Check(list.Children.Count==4 && ((TextBlock)list.Children[0]).Text=="Gemini Models","balance card model groups");
+        Check(list.Children.Count==2 && list.GroupCount==2 && list.SelectedGroupIndex==0 && list.Children[0] is Viewbox,
+            "multi-group balance card uses compact capsule tab bar above active group body");
         var periods=(StackPanel)list.Children[1];
-        var fiveHour=(DockPanel)periods.Children[0];
-        var weekly=(DockPanel)periods.Children[1];
+        var periodRows=periods.Children.OfType<DockPanel>().ToArray();
+        var fiveHour=periodRows[0];
+        var weekly=periodRows[1];
         var partial=(Grid)fiveHour.Children[0];
         Check(((TextBlock)fiveHour.Children[2]).Text=="五小时剩余" && ((TextBlock)weekly.Children[2]).Text=="每周剩余" &&
               ((TextBlock)fiveHour.Children[1]).Text=="40%","localized periods, five-hour balance above weekly balance");
+        Check(periods.Children.OfType<TextBlock>().Any(t=>t.Text=="满额 · 使用后开始计时"),
+            "100% rolling bucket without resetTime shows friendly unstarted-timer hint");
+        var empty=(Grid)periodRows[2].Children[0];
+        Check(((TextBlock)weekly.Children[1]).Text=="100%" && partial.Children[1] is System.Windows.Shapes.Path && empty.Children.Count==1,"full, partial and empty quota rings");
+        list.SelectGroup(1);
+        var amount=(DockPanel)periods.Children[0];
+        Check(list.SelectedGroupIndex==1 && periods.Children.Count==1 && amount.Children.Count==2 && ((TextBlock)amount.Children[0]).Text=="12",
+            "switching balance card tab renders second group cleanly with no percentage ring on absolute counts");
         // Verify traffic-light quota colors (<15% coral pill + red ring, 15%-40% amber, >=40% green) and rounded arc caps.
         var warningGroups=Quota.Groups(@"{""response"":{""groups"":[{""displayName"":""Gemini Models"",""buckets"":[{""bucketId"":""5h"",""displayName"":""Five Hour"",""remainingFraction"":0.12},{""bucketId"":""week"",""displayName"":""Weekly"",""remainingFraction"":0.34}]}]}}");
         var warningCard=BalanceCard.Build(warningGroups);
@@ -118,10 +128,6 @@ class Regression {
         var approvalCard=BalanceCard.BuildApproval();
         Check(approvalCard!=null && approvalCard.Children[0] is Border && ((TextBlock)approvalCard.Children[1]).Text=="请求老大批准中...","approval notice renders styled badge card");
         Check(BalanceCard.ForNotice("请求老大批准中...")==null,"plain notice text must not hijack approval card");
-        var empty=(Grid)((DockPanel)periods.Children[2]).Children[0];
-        var amount=(DockPanel)((StackPanel)list.Children[3]).Children[0];
-        Check(((TextBlock)weekly.Children[1]).Text=="100%" && partial.Children[1] is System.Windows.Shapes.Path && empty.Children.Count==1,"full, partial and empty quota rings");
-        Check(amount.Children.Count==2 && ((TextBlock)amount.Children[0]).Text=="12","absolute counts have no percentage ring");
         var mixed=RowsAsText(@"{""response"":{""groups"":[{""displayName"":""A"",""buckets"":[{""bucketId"":""weekly"",""remainingFraction"":0}]}],""buckets"":[{""bucketId"":""weekly"",""remainingFraction"":0},{""bucketId"":""extra"",""remainingAmount"":""12""}]}}");
         Check(mixed.Contains("extra · 12") && mixed.IndexOf("weekly")==mixed.LastIndexOf("weekly"),"mixed quota buckets");
         Check(mixed.Contains("weekly · 0%"),"zero balance");

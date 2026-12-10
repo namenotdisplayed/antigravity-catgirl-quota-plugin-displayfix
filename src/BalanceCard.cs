@@ -10,6 +10,8 @@ using System.Windows.Shapes;
 internal sealed class BalanceCard : StackPanel {
     internal const double ContentWidth=166;
     internal static readonly FontFamily BubbleFont=new FontFamily("SimSun");
+    internal static readonly FontFamily QuoteFont=new FontFamily("Microsoft YaHei UI, SimHei");
+    static readonly Typeface QuoteTypeface=new Typeface(QuoteFont,FontStyles.Normal,FontWeights.Bold,FontStretches.Normal);
     internal static readonly FontFamily CardFont=new FontFamily("Microsoft YaHei UI, Segoe UI");
     internal static readonly FontFamily NumberFont=new FontFamily("Segoe UI Variable Display, Segoe UI");
     internal static readonly Brush Indigo=BrushOf("#283870");
@@ -38,6 +40,10 @@ internal sealed class BalanceCard : StackPanel {
     static readonly Brush RefillPillBg=BrushOf("#E7F8F0");
     static readonly Brush RefillPillBorder=BrushOf("#5BC893");
     static readonly Brush RefillText=BrushOf("#157A4F");
+    static readonly Brush WeeklyPillBg=BrushOf("#FFF6E0");
+    static readonly Brush WeeklyPillBorder=BrushOf("#F2B63D");
+    static readonly Brush WeeklyPillText=BrushOf("#A66000");
+    static readonly Brush WeeklyDot=BrushOf("#E59400");
     static readonly Brush GeminiSparkBrush=CreateGeminiGradient();
 
     static Brush CreateGeminiGradient(){
@@ -69,6 +75,94 @@ internal sealed class BalanceCard : StackPanel {
         TextElement.SetFontFamily(this,CardFont);
         TextElement.SetFontSize(this,12);
         TextElement.SetForeground(this,BodyInk);
+    }
+
+    static double VisualUnits(string text){
+        double sum=0;
+        foreach(char ch in text)sum+=ch<=0x00FF?0.5:1.0;
+        return sum;
+    }
+
+    static bool IsBreakPunctuation(char ch){
+        return ch=='，' || ch=='、' || ch=='。' || ch=='！' || ch=='？' || ch=='…' || ch==',' || ch=='!' || ch=='?';
+    }
+
+    static bool IsTrailingPunctuation(char ch){
+        return IsBreakPunctuation(ch) || ch=='.' || ch=='”' || ch=='」' || ch=='』' || ch=='）' || ch==')';
+    }
+
+    internal static string[] SplitQuoteLines(string raw){
+        string s=(raw??"").Trim();
+        if(s.Length==0)return new[]{""};
+        if(VisualUnits(s)<=6.5)return new[]{s};
+
+        // 1. Prefer natural semantic break after punctuation (comma, ellipsis, etc.) when reasonably balanced.
+        int bestPunc=-1;
+        double bestImbalance=double.MaxValue;
+        double totalUnits=VisualUnits(s);
+        for(int i=0;i<s.Length-1;i++){
+            if(!IsBreakPunctuation(s[i]))continue;
+            int end=i+1;
+            while(end<s.Length && IsBreakPunctuation(s[end]))end++;
+            if(end>=s.Length)continue;
+            double leftU=VisualUnits(s.Substring(0,end));
+            double rightU=totalUnits-leftU;
+            if(leftU>=2.5 && rightU>=2.5 && rightU<=8.5 && Math.Abs(leftU-rightU)<=4.5){
+                double imb=Math.Abs(leftU-rightU);
+                if(imb<bestImbalance){bestImbalance=imb;bestPunc=end;}
+            }
+            i=end-1;
+        }
+        if(bestPunc>0)return new[]{s.Substring(0,bestPunc).TrimEnd(),s.Substring(bestPunc).TrimStart()};
+
+        // 2. For medium quotes (<=14 units), split evenly into 2 balanced lines.
+        if(totalUnits<=14.5){
+            int cut=s.Length/2;
+            while(cut>2 && cut<s.Length && IsTrailingPunctuation(s[cut]))cut--;
+            if(cut<=1 || cut>=s.Length)cut=s.Length/2;
+            return new[]{s.Substring(0,cut).TrimEnd(),s.Substring(cut).TrimStart()};
+        }
+
+        // 3. For longer custom quotes, split evenly into 3 balanced lines.
+        int step=(s.Length+2)/3;
+        int c1=step,c2=Math.Min(s.Length-1,step*2);
+        while(c1>2 && c1<s.Length && IsTrailingPunctuation(s[c1]))c1--;
+        while(c2>c1+1 && c2<s.Length && IsTrailingPunctuation(s[c2]))c2--;
+        var parts=new List<string>(3);
+        if(c1>0)parts.Add(s.Substring(0,c1).Trim());
+        if(c2>c1)parts.Add(s.Substring(c1,c2-c1).Trim());
+        if(c2<s.Length)parts.Add(s.Substring(c2).Trim());
+        return parts.Where(p=>p.Length>0).ToArray();
+    }
+
+    // Binary-searches the largest crisp bold font size whose lines stay inside the inner oval chord.
+    internal static double FitQuoteFontSize(string[] lines,bool beside,out double lineHeight){
+        const double lhFactor=1.15;
+        double rx=beside?65.0:93.0;
+        double ry=beside?47.0:45.5;
+        double lo=12.0,hi=beside?44.0:58.0;
+        var culture=System.Globalization.CultureInfo.CurrentUICulture;
+        for(int iter=0;iter<14;iter++){
+            double mid=(lo+hi)/2.0;
+            double lh=mid*lhFactor;
+            double totalH=lines.Length*lh;
+            bool fits=totalH<=ry*2.0;
+            if(fits){
+                for(int i=0;i<lines.Length;i++){
+                    double topY=-totalH/2.0+i*lh+lh*0.10;
+                    double botY=-totalH/2.0+(i+1)*lh-lh*0.10;
+                    double worstDy=Math.Max(Math.Abs(topY),Math.Abs(botY));
+                    if(worstDy>=ry){fits=false;break;}
+                    double allowedW=2.0*rx*Math.Sqrt(1.0-(worstDy/ry)*(worstDy/ry));
+                    var ft=new FormattedText(lines[i],culture,FlowDirection.LeftToRight,QuoteTypeface,mid,Indigo,1.0);
+                    if(ft.WidthIncludingTrailingWhitespace>allowedW){fits=false;break;}
+                }
+            }
+            if(fits)lo=mid;else hi=mid;
+        }
+        double size=Math.Floor(lo*2.0)/2.0;
+        lineHeight=Math.Round(size*lhFactor,1);
+        return size;
     }
 
     internal static string Remaining(TimeSpan span){
@@ -174,6 +268,52 @@ internal sealed class BalanceCard : StackPanel {
             Text=names+"已恢复至 100%",FontSize=11.5,Foreground=RefillText,FontWeight=FontWeights.SemiBold,
             TextAlignment=TextAlignment.Center,TextWrapping=TextWrapping.Wrap
         });
+        return card;
+    }
+
+    internal static BalanceCard BuildWeeklyReset(List<RefillEvent> events){
+        var card=new BalanceCard();
+        bool early=events!=null && events.Any(e=>e.IsEarlyReset);
+        var badgeRow=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+        badgeRow.Children.Add(new Ellipse{Width=6,Height=6,Fill=WeeklyDot,Margin=new Thickness(0,0,5,0),VerticalAlignment=VerticalAlignment.Center});
+        badgeRow.Children.Add(new TextBlock{
+            Text=early?"官方提前重置":"每周额度重置",
+            FontSize=10.5,FontWeight=FontWeights.Bold,Foreground=WeeklyPillText,VerticalAlignment=VerticalAlignment.Center
+        });
+        card.Children.Add(new Border{
+            Background=WeeklyPillBg,BorderBrush=WeeklyPillBorder,BorderThickness=new Thickness(1),
+            CornerRadius=new CornerRadius(8),Padding=new Thickness(8,1.5,9,1.5),
+            HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,3.5),Child=badgeRow
+        });
+        card.Children.Add(new TextBlock{
+            Text=early?"收到每周额度重置！":"每周额度已重置！",
+            FontSize=14.5,FontWeight=FontWeights.Bold,Foreground=TitleInk,
+            TextAlignment=TextAlignment.Center,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,2.5)
+        });
+        string detail;
+        if(events!=null && events.Count==1){
+            var e=events[0];
+            detail=e.Label+" "+RefillMonitor.FormatPercentValue(e.PreviousFraction)+" → "+RefillMonitor.FormatPercentValue(e.NewFraction);
+        }else if(events!=null && events.Count>1){
+            detail=string.Join("、",events.Select(e=>e.Label).Distinct().ToArray())+"已恢复";
+        }else{
+            detail="每周额度已恢复至 100%";
+        }
+        card.Children.Add(new TextBlock{
+            Text=detail,FontSize=11.5,Foreground=WeeklyPillText,FontWeight=FontWeights.SemiBold,
+            TextAlignment=TextAlignment.Center,TextWrapping=TextWrapping.Wrap
+        });
+        if(early && events!=null){
+            var maxSaved=events.Where(e=>e.IsEarlyReset).Select(e=>e.SavedTime).DefaultIfEmpty(TimeSpan.Zero).Max();
+            string savedText=RefillMonitor.FormatSavedSpan(maxSaved);
+            if(savedText!=""){
+                card.Children.Add(new TextBlock{
+                    Text="比原计划提前 "+savedText,FontSize=10,Foreground=MutedInk,
+                    TextAlignment=TextAlignment.Center,TextWrapping=TextWrapping.NoWrap,
+                    TextTrimming=TextTrimming.CharacterEllipsis,Margin=new Thickness(0,1.5,0,0)
+                });
+            }
+        }
         return card;
     }
 
@@ -446,60 +586,225 @@ internal sealed class BalanceCard : StackPanel {
         return ring;
     }
 
+    static readonly Brush TabIdleBg=BrushOf("#EDF1FA");
+    static readonly Brush TabIdleInk=BrushOf("#43507A");
+    static readonly Brush TabLowDot=BrushOf("#F04438");
+    static readonly Brush WarnSurfaceBg=BrushOf("#FFF7E6");
+    static readonly Brush NeutralPillBg=BrushOf("#EEF2FA");
+    static readonly Brush CardSurfaceBg=BrushOf("#F5F7FC");
+
+    List<Quota.Group> tabGroups;
+    readonly List<Border> tabPills=new List<Border>();
+    readonly List<TextBlock> tabLabels=new List<TextBlock>();
+    StackPanel tabBodyHost;
+    Action<string> onGroupSelected;
+    internal int SelectedGroupIndex { get; private set; }
+    internal int GroupCount { get { return tabGroups==null?0:tabGroups.Count; } }
+
+    internal static string ShortGroupTabName(string name){
+        if(string.IsNullOrWhiteSpace(name))return "其他";
+        string s=name.Trim();
+        bool hasGemini=s.IndexOf("gemini",StringComparison.OrdinalIgnoreCase)>=0;
+        bool hasClaude=s.IndexOf("claude",StringComparison.OrdinalIgnoreCase)>=0;
+        bool hasGpt=s.IndexOf("gpt",StringComparison.OrdinalIgnoreCase)>=0 ||
+                    s.IndexOf("openai",StringComparison.OrdinalIgnoreCase)>=0;
+        if(hasGemini && !hasClaude && !hasGpt)return "Gemini";
+        if(hasClaude && hasGpt)return "Claude/GPT";
+        if(hasClaude)return "Claude";
+        if(hasGpt)return "GPT";
+        string[] trimSuffixes=new[]{" Models"," models"," Quota"," quota"," 额度"," 模型"};
+        foreach(string suf in trimSuffixes){
+            if(s.EndsWith(suf,StringComparison.OrdinalIgnoreCase) && s.Length>suf.Length){
+                s=s.Substring(0,s.Length-suf.Length).Trim();
+                break;
+            }
+        }
+        return s.Length>10?s.Substring(0,9)+"…":s;
+    }
+
+    internal static int PickInitialGroupIndex(List<Quota.Group> groups,string activeModel,string preferredGroupName=null){
+        if(groups==null || groups.Count<=1)return 0;
+        if(!string.IsNullOrWhiteSpace(preferredGroupName)){
+            for(int i=0;i<groups.Count;i++){
+                if(string.Equals(groups[i].Name??"",preferredGroupName,StringComparison.OrdinalIgnoreCase))return i;
+            }
+        }
+        if(!string.IsNullOrWhiteSpace(activeModel)){
+            bool want3p=activeModel.IndexOf("claude",StringComparison.OrdinalIgnoreCase)>=0 ||
+                        activeModel.IndexOf("gpt",StringComparison.OrdinalIgnoreCase)>=0 ||
+                        activeModel.IndexOf("openai",StringComparison.OrdinalIgnoreCase)>=0;
+            bool wantGemini=activeModel.IndexOf("gemini",StringComparison.OrdinalIgnoreCase)>=0 ||
+                            activeModel.IndexOf("hydrogen",StringComparison.OrdinalIgnoreCase)>=0 ||
+                            activeModel.IndexOf("carbon",StringComparison.OrdinalIgnoreCase)>=0 ||
+                            activeModel.IndexOf("argon",StringComparison.OrdinalIgnoreCase)>=0 ||
+                            activeModel.IndexOf("neon",StringComparison.OrdinalIgnoreCase)>=0;
+            for(int i=0;i<groups.Count;i++){
+                string gname=groups[i].Name??"";
+                bool is3p=Quota.IsThirdPartyBucket(gname,"",gname) ||
+                          (groups[i].Entries!=null && groups[i].Entries.Any(e=>Quota.IsThirdPartyBucket(e.GroupName,e.Id,e.Label)));
+                if(want3p && is3p)return i;
+                if(wantGemini && !is3p && gname.IndexOf("gemini",StringComparison.OrdinalIgnoreCase)>=0)return i;
+            }
+        }
+        return 0;
+    }
+
+    static bool HasLowEntry(Quota.Group group){
+        return group!=null && group.Entries!=null && group.Entries.Any(e=>IsLow(e.Fraction));
+    }
+
+    void PopulateGroupRows(StackPanel rows,Quota.Group group,bool tabbed){
+        rows.Children.Clear();
+        countdowns.Clear();
+        nextUpdate=DateTimeOffset.MinValue;
+        if(group==null || group.Entries==null)return;
+        foreach(var item in group.Entries.Select(e=>new {Entry=e, Cycle=Quota.PeriodOf(e.Window,e.Label,e.Id)}).OrderBy(x=>x.Cycle)){
+            var entry=item.Entry;
+            bool low=IsLow(entry.Fraction);
+            var row=new DockPanel{Margin=new Thickness(2,0,2,0)};
+            if(entry.Fraction.HasValue){
+                var ring=Ring(entry.Fraction.Value);
+                DockPanel.SetDock(ring,Dock.Right);
+                row.Children.Add(ring);
+            }
+            var valueText=new TextBlock{
+                Text=entry.Value,FontFamily=NumberFont,FontSize=low?14:15,FontWeight=FontWeights.Bold,
+                LineHeight=17,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
+                Foreground=ValueBrush(entry.Fraction),VerticalAlignment=VerticalAlignment.Center
+            };
+            UIElement valueElement;
+            if(low){
+                valueElement=new Border{
+                    Background=LowPillBg,CornerRadius=new CornerRadius(4),
+                    Padding=new Thickness(4,0,4,0),Margin=new Thickness(4,0,0,0),
+                    VerticalAlignment=VerticalAlignment.Center,Child=valueText
+                };
+            }else{
+                valueText.Margin=new Thickness(4,0,0,0);
+                valueElement=valueText;
+            }
+            DockPanel.SetDock(valueElement,Dock.Right);
+            row.Children.Add(valueElement);
+            string label=item.Cycle==Quota.Period.FiveHours?"五小时剩余":item.Cycle==Quota.Period.Weekly?"每周剩余":entry.Label;
+            row.Children.Add(new TextBlock{
+                Text=label,FontSize=13.5,FontWeight=FontWeights.SemiBold,Foreground=BodyInk,
+                LineHeight=17,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
+                TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center
+            });
+            rows.Children.Add(row);
+            DateTimeOffset reset;
+            if(Quota.TryReset(entry.RawReset,out reset)){
+                AddReset(rows,reset,TextAlignment.Left,"",low,tabbed?11:11.5,tabbed?13:13.5,tabbed,1);
+            }else if(entry.Fraction.HasValue && entry.Fraction.Value>=RefillMonitor.FullThreshold && item.Cycle!=Quota.Period.Other){
+                rows.Children.Add(new TextBlock{
+                    Text="满额 · 使用后开始计时",
+                    FontSize=tabbed?10.5:11,
+                    LineHeight=tabbed?13:13.5,
+                    LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
+                    Foreground=MutedInk,
+                    Margin=new Thickness(6,0,1,1),
+                    TextAlignment=TextAlignment.Left,
+                    TextWrapping=TextWrapping.NoWrap,
+                    TextTrimming=TextTrimming.CharacterEllipsis
+                });
+            }
+        }
+        UpdateCountdowns(DateTimeOffset.UtcNow);
+    }
+
+    internal void SelectGroup(int index){
+        if(tabGroups==null || tabGroups.Count==0 || tabBodyHost==null)return;
+        int wrapped=((index%tabGroups.Count)+tabGroups.Count)%tabGroups.Count;
+        SelectedGroupIndex=wrapped;
+        for(int i=0;i<tabPills.Count;i++){
+            bool active=i==wrapped;
+            tabPills[i].Background=active?TitleInk:TabIdleBg;
+            tabLabels[i].Foreground=active?Brushes.White:TabIdleInk;
+        }
+        PopulateGroupRows(tabBodyHost,tabGroups[wrapped],true);
+        if(onGroupSelected!=null)onGroupSelected(tabGroups[wrapped].Name??"");
+    }
+
     internal static BalanceCard Build(List<Quota.Group> groups){
+        return Build(groups,null,null,null);
+    }
+
+    internal static BalanceCard Build(List<Quota.Group> groups,string activeModel,string preferredGroupName=null,Action<string> onGroupSelected=null){
         var list=new BalanceCard();
-        bool multi=groups.Count>1;
-        for(int gi=0;gi<groups.Count;gi++){
-            var group=groups[gi];
+        if(groups==null || groups.Count==0)return list;
+        if(groups.Count==1){
+            var group=groups[0];
             list.Children.Add(new TextBlock{
                 Text=string.IsNullOrWhiteSpace(group.Name)?"套餐额度":group.Name,
-                FontFamily=NumberFont,FontWeight=FontWeights.Bold,FontSize=multi?13.5:15.5,
-                LineHeight=multi?15.5:17.5,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
+                FontFamily=NumberFont,FontWeight=FontWeights.Bold,FontSize=15.5,
+                LineHeight=17.5,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
                 Foreground=TitleInk,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,
-                Margin=new Thickness(0,gi>0?4:0,0,1)
+                Margin=new Thickness(0,0,0,1)
             });
             var rows=new StackPanel();
-            foreach(var item in group.Entries.Select(e=>new {Entry=e, Cycle=Quota.PeriodOf(e.Window,e.Label,e.Id)}).OrderBy(x=>x.Cycle)){
-                var entry=item.Entry;
-                bool low=IsLow(entry.Fraction);
-                var row=new DockPanel{Margin=new Thickness(2,0,2,0)};
-                if(entry.Fraction.HasValue){
-                    var ring=Ring(entry.Fraction.Value);
-                    DockPanel.SetDock(ring,Dock.Right);
-                    row.Children.Add(ring);
-                }
-                var valueText=new TextBlock{
-                    Text=entry.Value,FontFamily=NumberFont,FontSize=multi?(low?13:13.5):(low?14:15),FontWeight=FontWeights.Bold,
-                    LineHeight=multi?15.5:17,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
-                    Foreground=ValueBrush(entry.Fraction),VerticalAlignment=VerticalAlignment.Center
-                };
-                UIElement valueElement;
-                if(low){
-                    valueElement=new Border{
-                        Background=LowPillBg,CornerRadius=new CornerRadius(4),
-                        Padding=new Thickness(4,0,4,0),Margin=new Thickness(4,0,0,0),
-                        VerticalAlignment=VerticalAlignment.Center,Child=valueText
-                    };
-                }else{
-                    valueText.Margin=new Thickness(4,0,0,0);
-                    valueElement=valueText;
-                }
-                DockPanel.SetDock(valueElement,Dock.Right);
-                row.Children.Add(valueElement);
-                string label=item.Cycle==Quota.Period.FiveHours?"五小时剩余":item.Cycle==Quota.Period.Weekly?"每周剩余":entry.Label;
-                row.Children.Add(new TextBlock{
-                    Text=label,FontSize=multi?12.5:13.5,FontWeight=FontWeights.SemiBold,Foreground=BodyInk,
-                    LineHeight=multi?15.5:17,LineStackingStrategy=LineStackingStrategy.BlockLineHeight,
-                    TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center
-                });
-                rows.Children.Add(row);
-                DateTimeOffset reset;
-                if(Quota.TryReset(entry.RawReset,out reset))
-                    list.AddReset(rows,reset,TextAlignment.Left,"",low,multi?10.5:11.5,multi?12.5:13.5,multi,multi?0.5:1);
-            }
+            list.PopulateGroupRows(rows,group,false);
             list.Children.Add(rows);
+            return list;
         }
-        list.UpdateCountdowns(DateTimeOffset.UtcNow);
+
+        // Plan A: Multi-group capsule tab bar inside the classic 224x162 bubble.
+        // Active group renders at 100% full readable typography with zero Viewbox shrinking.
+        list.tabGroups=groups;
+        var tabRow=new StackPanel{
+            Orientation=Orientation.Horizontal,
+            HorizontalAlignment=HorizontalAlignment.Center
+        };
+        for(int i=0;i<groups.Count;i++){
+            int tabIdx=i;
+            var group=groups[i];
+            var inner=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            if(HasLowEntry(group)){
+                inner.Children.Add(new Ellipse{
+                    Width=4.8,Height=4.8,Fill=TabLowDot,
+                    Margin=new Thickness(0,0,3.5,0),VerticalAlignment=VerticalAlignment.Center
+                });
+            }
+            var lbl=new TextBlock{
+                Text=ShortGroupTabName(group.Name),
+                FontFamily=NumberFont,FontSize=10.5,FontWeight=FontWeights.Bold,
+                VerticalAlignment=VerticalAlignment.Center
+            };
+            inner.Children.Add(lbl);
+            var pill=new Border{
+                CornerRadius=new CornerRadius(8),
+                Padding=new Thickness(6.5,1.5,6.5,1.5),
+                Margin=new Thickness(i==0?0:3.5,0,0,0),
+                Cursor=System.Windows.Input.Cursors.Hand,
+                ToolTip=string.IsNullOrWhiteSpace(group.Name)?"其他额度":group.Name,
+                Child=inner
+            };
+            pill.MouseLeftButtonUp+=(s,e)=>{
+                e.Handled=true;
+                list.SelectGroup(tabIdx);
+            };
+            list.tabPills.Add(pill);
+            list.tabLabels.Add(lbl);
+            tabRow.Children.Add(pill);
+        }
+        var tabBarHost=new Viewbox{
+            Stretch=Stretch.Uniform,
+            StretchDirection=StretchDirection.DownOnly,
+            MaxHeight=19,
+            HorizontalAlignment=HorizontalAlignment.Center,
+            Margin=new Thickness(0,0,0,3),
+            Child=tabRow
+        };
+        list.Children.Add(tabBarHost);
+        list.tabBodyHost=new StackPanel();
+        list.Children.Add(list.tabBodyHost);
+        list.Background=Brushes.Transparent; // Enable mouse wheel hit-testing across full card area.
+        list.PreviewMouseWheel+=(s,e)=>{
+            e.Handled=true;
+            list.SelectGroup(list.SelectedGroupIndex+(e.Delta<0?1:-1));
+        };
+        int initial=PickInitialGroupIndex(groups,activeModel,preferredGroupName);
+        list.SelectGroup(initial);
+        list.onGroupSelected=onGroupSelected;
         return list;
     }
 
@@ -519,7 +824,7 @@ internal sealed class BalanceCard : StackPanel {
             Foreground=waitingCount>0?WarnText:UsageDeltaInk,VerticalAlignment=VerticalAlignment.Center
         });
         card.Children.Add(new Border{
-            Background=waitingCount>0?BrushOf("#FFF7E6"):UsagePillBg,
+            Background=waitingCount>0?WarnSurfaceBg:UsagePillBg,
             BorderBrush=waitingCount>0?MidRing:UsagePillBorder,
             BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),
             Padding=new Thickness(7,1,8,1),HorizontalAlignment=HorizontalAlignment.Center,
@@ -532,7 +837,7 @@ internal sealed class BalanceCard : StackPanel {
                 shown++;
                 var row=new DockPanel{LastChildFill=true};
                 var actionTag=new Border{
-                    Background=win.WaitingApproval?UsageDeltaInk:BrushOf("#EEF2FA"),
+                    Background=win.WaitingApproval?UsageDeltaInk:NeutralPillBg,
                     CornerRadius=new CornerRadius(4),Padding=new Thickness(5,1,5,1),
                     Margin=new Thickness(4,0,0,0),VerticalAlignment=VerticalAlignment.Center,
                     Child=new TextBlock{
@@ -557,7 +862,7 @@ internal sealed class BalanceCard : StackPanel {
                     VerticalAlignment=VerticalAlignment.Center
                 });
                 var itemBorder=new Border{
-                    Background=win.WaitingApproval?BrushOf("#FFF7E6"):BrushOf("#F5F7FC"),
+                    Background=win.WaitingApproval?WarnSurfaceBg:CardSurfaceBg,
                     BorderBrush=win.WaitingApproval?MidRing:HairlineInk,
                     BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(6),
                     Padding=new Thickness(5,2.5,5,2.5),Margin=new Thickness(0,0,0,2.5),

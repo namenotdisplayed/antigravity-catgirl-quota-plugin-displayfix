@@ -12,17 +12,29 @@ internal sealed class QuoteEditor : EditorWindow {
     readonly TextBox input=new TextBox{MinHeight=28,VerticalContentAlignment=VerticalAlignment.Center};
     readonly Button add=new Button{Content="添加",IsEnabled=false};
     readonly Button remove=new Button{Content="删除所选",IsEnabled=false};
+    readonly Button restore=new Button{Content="恢复默认"};
     internal QuoteEditor(QuoteBook book,ResourceDictionary theme,bool dark):base(theme,dark){
         this.book=book;
-        Title="管理自动语录";Width=420;Height=418;MinWidth=320;MinHeight=240;
+        Title="管理自动语录";Width=420;Height=438;MinWidth=320;MinHeight=260;
         var panel=new DockPanel{Margin=new Thickness(16)};
+        var top=new Grid{Margin=new Thickness(0,0,0,10)};
+        top.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        top.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var hint=new TextBlock{Text="连续点击猫猫时随机弹出的语录",VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
         var edit=new DockPanel{Margin=new Thickness(0,12,0,0)};
         if(!SystemParameters.HighContrast){
+            hint.SetResourceReference(TextBlock.ForegroundProperty,"MenuMuted");
             list.Style=(Style)theme["QuoteList"];list.ItemContainerStyle=(Style)theme["QuoteRow"];
             input.Style=(Style)theme["QuoteInput"];
             add.Style=(Style)theme["QuoteAdd"];remove.Style=(Style)theme["QuoteButton"];
+            restore.Style=(Style)theme["QuoteButton"];
             remove.SetResourceReference(ForegroundProperty,"MenuCloseInk");
         }
+        restore.Padding=new Thickness(10,4,10,4);
+        restore.MinHeight=26;
+        Grid.SetColumn(hint,0);top.Children.Add(hint);
+        Grid.SetColumn(restore,1);top.Children.Add(restore);
+        DockPanel.SetDock(top,Dock.Top);panel.Children.Add(top);
         foreach(var button in new[]{remove,add}){
             button.Padding=new Thickness(12,5,12,5);
             button.Margin=new Thickness(6,0,0,0);
@@ -42,6 +54,10 @@ internal sealed class QuoteEditor : EditorWindow {
             if(index<0)return;
             var updated=book.Lines.ToList();updated.RemoveAt(index);
             if(Save(updated.ToArray()) && updated.Count>0)list.SelectedIndex=Math.Min(index,updated.Count-1);
+        };
+        restore.Click+=(s,e)=>{
+            var answer=MessageBox.Show(this,"确定恢复为内置默认语录吗？这会覆盖你当前的自定义语录列表。",Title,MessageBoxButton.YesNo,MessageBoxImage.Question);
+            if(answer==MessageBoxResult.Yes)Save(QuoteBook.DefaultLines);
         };
     }
     void AddLine(){

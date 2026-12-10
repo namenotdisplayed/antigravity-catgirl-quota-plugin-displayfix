@@ -43,10 +43,19 @@ internal static class LedgerAudit {
             "includeAllModels=true exposes Claude and GPT group");
         Check(all[1].Entries[0].GroupName=="Claude and GPT models","entries carry parent GroupName");
 
-        // Multi-group BalanceCard keeps exact 2*groups.Count structure and fits inside bubble.
-        var card=BalanceCard.Build(all);
-        Check(card.Children.Count==4 && ((TextBlock)card.Children[2]).Text=="Claude and GPT models",
-            "multi-group BalanceCard renders both group headings");
+        // Plan A: Multi-group BalanceCard renders capsule tab bar + single full-size active group body (never shrunk).
+        string picked=null;
+        var card=BalanceCard.Build(all,"Claude Opus 5.5",null,name=>picked=name);
+        Check(card.Children.Count==2 && card.GroupCount==2 && card.SelectedGroupIndex==1 && picked==null,
+            "multi-group BalanceCard pre-selects active model's group (Claude/GPT) without dirtying manual preference");
+        Check(BalanceCard.ShortGroupTabName("Gemini Models")=="Gemini" &&
+              BalanceCard.ShortGroupTabName("Claude and GPT models")=="Claude/GPT",
+            "group tab names stay crisp and concise");
+        card.SelectGroup(0);
+        Check(card.SelectedGroupIndex==0 && picked=="Gemini Models",
+            "selecting tab switches active group and notifies preference callback");
+        card.Measure(new Size(BalanceCard.ContentWidth,double.PositiveInfinity));
+        Check(card.DesiredSize.Height<=86,"tabbed multi-group card stays compact for crisp unscaled typography");
 
         // Third-party refill label clearly distinguishes Claude/GPT from Gemini,
         // and disabling showAllModels skips background probes for third-party buckets.

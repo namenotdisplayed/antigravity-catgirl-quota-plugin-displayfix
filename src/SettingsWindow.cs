@@ -25,6 +25,7 @@ internal sealed class SettingsHost {
     internal Action OpenQuotes;
     internal Action OpenSounds;
     internal Action TestToast;
+    internal Action TestWeeklyReset;
     internal Action<ChimeKind> PreviewChime;
 }
 
@@ -35,7 +36,7 @@ internal sealed class SettingsWindow : EditorWindow {
     readonly Slider zoomSlider;
     readonly TextBlock zoomLabel;
     readonly Button btnLeft,btnRight;
-    readonly CheckBox chkMiniPeek,chkShowAll,chkRefill,chkApproval,chkWorking,chkMultiSession;
+    readonly CheckBox chkMiniPeek,chkShowAll,chkRefill,chkWeeklyReset,chkApproval,chkWorking,chkMultiSession;
     readonly StackPanel skinListPanel=new StackPanel();
     readonly TextBlock skinStatus=new TextBlock{FontSize=12,Margin=new Thickness(0,6,0,0),TextWrapping=TextWrapping.Wrap};
     bool syncing;
@@ -60,7 +61,7 @@ internal sealed class SettingsWindow : EditorWindow {
             header.SetResourceReference(Border.BorderBrushProperty,"MenuSeparator");
         }
         var headerDock=new DockPanel{LastChildFill=true};
-        var versionTag=new TextBlock{Text="v0.7.0 · 修改实时生效",FontSize=12,VerticalAlignment=VerticalAlignment.Center};
+        var versionTag=new TextBlock{Text="v0.8.0 · 修改实时生效",FontSize=12,VerticalAlignment=VerticalAlignment.Center};
         if(!SystemParameters.HighContrast)versionTag.SetResourceReference(TextBlock.ForegroundProperty,"MenuMuted");
         DockPanel.SetDock(versionTag,Dock.Right);
         headerDock.Children.Add(versionTag);
@@ -161,29 +162,35 @@ internal sealed class SettingsWindow : EditorWindow {
         var paneAlerts=new StackPanel();
         chkShowAll=MakeCheckBox("显示全部模型额度（含 Claude / GPT 等分组）",()=>PushAlerts());
         chkRefill=MakeCheckBox("额度 100% 满血回满弹窗提醒（含后台退避探测）",()=>PushAlerts());
+        chkWeeklyReset=MakeCheckBox("官方 / 提前每周额度重置提醒（含后台低频巡检）",()=>PushAlerts());
         chkApproval=MakeCheckBox("审批提示音与后台 Windows 原生通知",()=>PushAlerts());
         chkWorking=MakeCheckBox("AI 干活呼吸动画与头顶状态角标",()=>PushAlerts());
         chkMultiSession=MakeCheckBox("多会话并发计数与待审批窗口聚合切窗",()=>PushAlerts());
         paneAlerts.Children.Add(MakeCheckCard(chkShowAll,"关闭时仅聚焦当前账户 Gemini 套餐额度；开启后同步展示第三方模型额度。"));
         paneAlerts.Children.Add(MakeCheckCard(chkRefill,"额度消耗后后台低频监测重置，满血瞬间弹原生通知并支持一键切回。"));
+        paneAlerts.Children.Add(MakeCheckCard(chkWeeklyReset,"谷歌给全员重置每周额度或提前恢复时，第一时间弹窗通知并在切回窗口时由猫猫报喜（后台每 15 分钟低频巡检，即使重置后已消耗少许额度也能识别）。"));
         paneAlerts.Children.Add(MakeCheckCard(chkApproval,"前台播放柔和轻音，切到其他软件时改为 Windows 通知中心提醒。"));
         paneAlerts.Children.Add(MakeCheckCard(chkWorking,"对话运行中开启 8 FPS 轻呼吸，空闲时自动停止保持极低功耗。"));
         paneAlerts.Children.Add(MakeCheckCard(chkMultiSession,"多个任务并行时在猫猫角标显示任务数，点击气泡中的待批项可一键切换窗口。"));
-        var testToastBtn=MakeActionButton("测试右下角提醒",false,()=>{if(host.TestToast!=null)host.TestToast();});
-        testToastBtn.Margin=new Thickness(0,8,0,0);
-        testToastBtn.HorizontalAlignment=HorizontalAlignment.Left;
-        paneAlerts.Children.Add(testToastBtn);
+        var testRow=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,8,0,0)};
+        var testToastBtn=MakeActionButton("测试满血提醒",false,()=>{if(host.TestToast!=null)host.TestToast();});
+        var testWeeklyBtn=MakeActionButton("测试每周重置提醒",false,()=>{if(host.TestWeeklyReset!=null)host.TestWeeklyReset();});
+        testWeeklyBtn.Margin=new Thickness(8,0,0,0);
+        testRow.Children.Add(testToastBtn);testRow.Children.Add(testWeeklyBtn);
+        paneAlerts.Children.Add(testRow);
         panes.Add(WrapScroll(paneAlerts));
 
         // Pane 3: Audio & Quotes
         var paneAudio=new StackPanel();
         var chimeRow=new StackPanel{Orientation=Orientation.Horizontal};
-        var c1=MakeActionButton("▶ 搭档播报",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Mascot);});
-        var c2=MakeActionButton("▶ 满血回满",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Refill);});
-        var c3=MakeActionButton("▶ 审批提醒",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Approval);});
-        c2.Margin=new Thickness(6,0,0,0);c3.Margin=new Thickness(6,0,0,0);
-        chimeRow.Children.Add(c1);chimeRow.Children.Add(c2);chimeRow.Children.Add(c3);
-        paneAudio.Children.Add(MakeSettingRow("内置轻提示音试听","柔和合成双/三音阶，不刺耳不打断工作",chimeRow));
+        var c1=MakeActionButton("▶ 播报",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Mascot);});
+        var c2=MakeActionButton("▶ 回满",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Refill);});
+        var c3=MakeActionButton("▶ 审批",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.Approval);});
+        var c4=MakeActionButton("▶ 周重置",false,()=>{if(host.PreviewChime!=null)host.PreviewChime(ChimeKind.WeeklyReset);});
+        foreach(var cb in new[]{c1,c2,c3,c4})cb.Padding=new Thickness(8,5,8,5);
+        c2.Margin=new Thickness(5,0,0,0);c3.Margin=new Thickness(5,0,0,0);c4.Margin=new Thickness(5,0,0,0);
+        chimeRow.Children.Add(c1);chimeRow.Children.Add(c2);chimeRow.Children.Add(c3);chimeRow.Children.Add(c4);
+        paneAudio.Children.Add(MakeSettingRow("内置轻提示音试听","柔和合成轻音阶，不刺耳不打断工作",chimeRow));
 
         var soundBtn=MakeActionButton("打开自定义音效管理…",false,()=>{if(host.OpenSounds!=null)host.OpenSounds();});
         paneAudio.Children.Add(MakeSettingRow("点击 / 按压 / 拖拽音效","支持替换为你喜欢的本地 .wav 音效文件",soundBtn));
@@ -297,6 +304,7 @@ internal sealed class SettingsWindow : EditorWindow {
         var next=new AlertSettings{
             ShowAllModels=chkShowAll.IsChecked==true,
             RefillToast=chkRefill.IsChecked==true,
+            WeeklyResetAlert=chkWeeklyReset.IsChecked==true,
             ApprovalAlert=chkApproval.IsChecked==true,
             WorkingPulse=chkWorking.IsChecked==true,
             MiniPeek=chkMiniPeek.IsChecked==true,
@@ -316,10 +324,11 @@ internal sealed class SettingsWindow : EditorWindow {
             chkMiniPeek.IsChecked=a.MiniPeek;
             chkShowAll.IsChecked=a.ShowAllModels;
             chkRefill.IsChecked=a.RefillToast;
+            chkWeeklyReset.IsChecked=a.WeeklyResetAlert;
             chkApproval.IsChecked=a.ApprovalAlert;
             chkWorking.IsChecked=a.WorkingPulse;
             chkMultiSession.IsChecked=a.MultiSession;
-            RebuildSkinList();
+            if(activeTab==1)RebuildSkinList();
         }finally{syncing=false;}
     }
 

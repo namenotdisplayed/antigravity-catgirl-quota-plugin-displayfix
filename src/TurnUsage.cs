@@ -32,6 +32,7 @@ internal static class TurnUsage {
     }
     static readonly TimeSpan PeerActiveWindow=TimeSpan.FromMinutes(5);
     static readonly TimeSpan WaitingActiveWindow=TimeSpan.FromMinutes(15);
+    static readonly TimeSpan StartupGraceWindow=TimeSpan.FromSeconds(2.5);
     static readonly string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "QuotaBuddy","turns-"+Process.GetCurrentProcess().SessionId);
     static readonly string MutexName=@"Local\QuotaBuddyTurns-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
@@ -74,6 +75,12 @@ internal static class TurnUsage {
         DateTimeOffset a,b;
         return Quota.TryReset(first,out a) && Quota.TryReset(second,out b) && a==b;
     }
+    static bool CompatibleReset(Bucket before,Bucket after){
+        if(SameReset(before.Reset,after.Reset))return true;
+        // Rolling 5h/weekly buckets omit resetTime while completely unused (100%);
+        // the server begins returning resetTime on the first turn that spends from them.
+        return string.IsNullOrEmpty(before.Reset) && before.Percent && before.Value>=100m;
+    }
     internal static string Difference(Turn turn,Sample after){
         string status;
         List<UsageHistory.BucketDelta> deltas;
@@ -91,7 +98,7 @@ internal static class TurnUsage {
         foreach(var item in before.Buckets.Select(b=>new {Bucket=b,Cycle=Quota.PeriodOf(b.Window,b.Label,b.Id)}).OrderBy(x=>x.Cycle)){
             var b=item.Bucket;
             var end=after.Buckets.Find(x=>x.Id==b.Id && x.Window==b.Window);
-            if(end==null || b.Percent!=end.Percent || !SameReset(b.Reset,end.Reset) || end.Value>b.Value){skipped=true;continue;}
+            if(end==null || b.Percent!=end.Percent || !CompatibleReset(b,end) || end.Value>b.Value){skipped=true;continue;}
             decimal used=b.Value-end.Value;
             if(used==0)continue;
             string label=Quota.FriendlyBucketLabel(item.Cycle,b.GroupName,b.Id,b.Label);
@@ -177,21 +184,162 @@ internal static class TurnUsage {
         var window=turn.Waiting?WaitingActiveWindow:PeerActiveWindow;
         return nowUtc-fileLastWriteUtc<=window;
     }
+    static Quota.ConversationInfo DefaultProbeConversationInfo(Guid id){
+        try{
+            using(var self=Process.GetCurrentProcess())return Quota.QueryConversationInfo(self.SessionId,id,800);
+        }catch(Exception){return new Quota.ConversationInfo();}
+    }
+    static bool TryParseTurnId(string path,out Guid id){
+        id=Guid.Empty;
+        string name=Path.GetFileNameWithoutExtension(path);
+        return !string.IsNullOrEmpty(name) && Guid.TryParseExact(name,"N",out id);
+    }
+    static bool ShouldAutoCloseByServerInfo(Turn turn,DateTime fileLastWriteUtc,DateTime nowUtc,Quota.ConversationInfo info){
+        if(turn==null || turn.Closed || info==null)return false;
+        if(info.IsSubagent)return true;
+        if(info.RunState==Quota.ConversationRunState.CanceledOrMissing)return true;
+        if(info.RunState==Quota.ConversationRunState.Idle && !turn.Waiting && nowUtc-fileLastWriteUtc>=StartupGraceWindow)return true;
+        return false;
+    }
+    static readonly Regex TranscriptSender=new Regex(@"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\s|$)",RegexOptions.CultureInvariant);
+    static bool IsMetaSubagent(IDictionary<string,object> meta,Guid id,out Guid rootId){
+        rootId=Guid.Empty;
+        if(meta==null)return false;
+        string parentRaw=Quota.Text(meta,"parentConversationId");
+        string rootRaw=Quota.Text(meta,"rootConversationId");
+        Guid parsedParent=Guid.Empty;
+        bool hasParentGuid=!string.IsNullOrWhiteSpace(parentRaw) && Guid.TryParse(parentRaw,out parsedParent);
+        bool hasValidParent=(hasParentGuid && parsedParent!=Guid.Empty && parsedParent!=id) ||
+            (!hasParentGuid && !string.IsNullOrWhiteSpace(parentRaw));
+        if(!string.IsNullOrWhiteSpace(rootRaw))Guid.TryParse(rootRaw,out rootId);
+        if(rootId==Guid.Empty && hasParentGuid && parsedParent!=Guid.Empty)rootId=parsedParent;
+        if(hasValidParent)return true;
+        if(rootId!=Guid.Empty && id!=Guid.Empty && rootId!=id)return true;
+        return object.Equals(Quota.Get(meta,"isSubagent"),true);
+    }
+    static bool TryReadTranscriptSubagent(IDictionary<string,object> meta,Guid id,string userProfile,out Guid parentId){
+        parentId=Guid.Empty;
+        string transcript=ExpandHome(Quota.Text(meta,"transcriptPath"),userProfile);
+        if(string.IsNullOrEmpty(transcript)){
+            string artifacts=ExpandHome(Quota.Text(meta,"artifactDirectoryPath"),userProfile);
+            if(!string.IsNullOrEmpty(artifacts))transcript=Path.Combine(artifacts,@".system_generated\logs\transcript.jsonl");
+        }
+        if(string.IsNullOrEmpty(transcript) || !File.Exists(transcript))return false;
+        try{
+            string firstLine;
+            using(var stream=new FileStream(transcript,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(var reader=new StreamReader(stream))
+                firstLine=reader.ReadLine();
+            if(string.IsNullOrWhiteSpace(firstLine) ||
+               firstLine.IndexOf("\"SYSTEM_MESSAGE\"",StringComparison.OrdinalIgnoreCase)<0)return false;
+            var step=new JavaScriptSerializer{MaxJsonLength=Math.Max(2097152,firstLine.Length*2)}.Deserialize<Dictionary<string,object>>(firstLine);
+            if(step==null)return false;
+            int idx;
+            if(!TryIntField(step,"step_index",0,out idx) || idx!=0)return false;
+            if(!Quota.Text(step,"source").Equals("SYSTEM",StringComparison.OrdinalIgnoreCase))return false;
+            if(!Quota.Text(step,"type").Equals("SYSTEM_MESSAGE",StringComparison.OrdinalIgnoreCase))return false;
+            var match=TranscriptSender.Match(Quota.Text(step,"content"));
+            if(!match.Success)return false;
+            Guid sender;
+            if(!Guid.TryParse(match.Groups[1].Value,out sender) || sender==Guid.Empty || sender==id)return false;
+            parentId=sender;
+            return true;
+        }catch(Exception){return false;}
+    }
+    static void TouchOpenRootTurn(string folder,Guid rootId){
+        if(string.IsNullOrEmpty(folder) || rootId==Guid.Empty)return;
+        try{
+            string rootPath=Path.Combine(folder,rootId.ToString("N")+".turn");
+            if(!File.Exists(rootPath))return;
+            var turn=ReadTurn(rootPath,new JavaScriptSerializer());
+            if(turn!=null && !turn.Closed)File.SetLastWriteTimeUtc(rootPath,DateTime.UtcNow);
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static void CloseStraySubagentTurn(string folder,Guid subagentId){
+        if(string.IsNullOrEmpty(folder) || subagentId==Guid.Empty)return;
+        try{
+            string subPath=Path.Combine(folder,subagentId.ToString("N")+".turn");
+            if(!File.Exists(subPath))return;
+            var json=new JavaScriptSerializer();
+            var turn=ReadTurn(subPath,json);
+            if(turn==null || turn.Closed)return;
+            turn.Waiting=false;turn.Closed=true;turn.Before=null;
+            Write(subPath,json.Serialize(turn));
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static void TryCloseStaleTurn(string path,DateTime expectedMtimeUtc,JavaScriptSerializer json,bool alreadyLocked){
+        Action close=()=>{
+            try{
+                if(!File.Exists(path))return;
+                if(File.GetLastWriteTimeUtc(path)!=expectedMtimeUtc)return;
+                var latest=ReadTurn(path,json);
+                if(latest==null || latest.Closed)return;
+                latest.Waiting=false;
+                latest.Closed=true;
+                latest.Before=null;
+                Write(path,json.Serialize(latest));
+            }catch(IOException){}catch(UnauthorizedAccessException){}
+        };
+        if(alreadyLocked)close();
+        else WithMutex(()=>{close();return true;});
+    }
+    static bool IsTerminalCancelReason(string reason){
+        if(string.IsNullOrWhiteSpace(reason))return false;
+        return reason.Equals("USER_CANCELED",StringComparison.OrdinalIgnoreCase) ||
+               reason.Equals("USER_CANCELLED",StringComparison.OrdinalIgnoreCase) ||
+               reason.Equals("TERMINAL_CUSTOM_HOOK",StringComparison.OrdinalIgnoreCase);
+    }
     internal static void HandleHook(string input,bool end){
-        ProcessHook(input,end,Folder,Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),Capture,WithMutex,SignalBalanceChanged,CurrentServerPid(false),UsageHistory.DefaultPath);
+        ProcessHook(input,end,Folder,Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),Capture,WithMutex,SignalBalanceChanged,CurrentServerPid(false),UsageHistory.DefaultPath,null,DefaultProbeConversationInfo);
+    }
+    static Func<Guid,Quota.ConversationInfo> WrapProbe(Func<Guid,Quota.ConversationRunState> probeState,Func<Guid,Quota.ConversationInfo> probeInfo){
+        if(probeInfo!=null)return probeInfo;
+        if(probeState==null)return null;
+        return cid=>new Quota.ConversationInfo{RunState=probeState(cid)};
     }
     internal static bool ProcessHook(string input,bool end,string folder,string userProfile,Func<Sample> capture,
-        Func<Func<bool>,bool> locked,Action onSettled,int serverPid=0,string historyPath=null){
+        Func<Func<bool>,bool> locked,Action onSettled,int serverPid=0,string historyPath=null,Func<Guid,Quota.ConversationRunState> probeConversation=null,Func<Guid,Quota.ConversationInfo> probeConversationInfo=null){
         if(string.IsNullOrWhiteSpace(input))return false;
         var meta=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(input);
         Guid id;
         if(meta==null || !Guid.TryParse(Quota.Text(meta,"conversationId"),out id))return false;
         if(!IsDesktopConversation(meta,id,userProfile))return false;
+        var probe=WrapProbe(probeConversation,probeConversationInfo);
+        Guid subagentRoot;
+        bool isSubagent=IsMetaSubagent(meta,id,out subagentRoot);
+        bool confirmedRoot=false;
+        if(!isSubagent && probe!=null){
+            var selfInfo=probe(id);
+            if(selfInfo!=null && selfInfo.IsSubagent){
+                isSubagent=true;
+                subagentRoot=selfInfo.RootConversationId;
+            }else if(selfInfo!=null && selfInfo.RootConversationId!=Guid.Empty && selfInfo.RootConversationId==id){
+                confirmedRoot=true;
+            }
+        }
+        if(!isSubagent && !confirmedRoot){
+            isSubagent=TryReadTranscriptSubagent(meta,id,userProfile,out subagentRoot);
+        }
+        if(isSubagent){
+            // Child subagents (image-generator, research, browser, etc.) run as part of their parent
+            // conversation's single turn; never let them create peer .turn files or mark the root Shared.
+            bool hasStray=!string.IsNullOrEmpty(folder) && File.Exists(Path.Combine(folder,id.ToString("N")+".turn"));
+            if(subagentRoot!=Guid.Empty || hasStray){
+                locked(()=>{
+                    if(subagentRoot!=Guid.Empty)TouchOpenRootTurn(folder,subagentRoot);
+                    if(hasStray)CloseStraySubagentTurn(folder,id);
+                    return false;
+                });
+            }
+            return false;
+        }
         return locked(()=>{
             int startStep=-1,invocation,step;
             bool firstInvocation=!end && TryIntField(meta,"invocationNum",0,out invocation) && invocation==0;
             if(firstInvocation && TryIntField(meta,"initialNumSteps",0,out step) && step>=0)startStep=step;
-            bool idle=!end || (meta.ContainsKey("fullyIdle")
+            string reason=Quota.Text(meta,"terminationReason");
+            bool canceled=end && IsTerminalCancelReason(reason);
+            bool idle=!end || canceled || (meta.ContainsKey("fullyIdle")
                 ?!Equals(meta["fullyIdle"],false)
                 :!(meta.ContainsKey("terminationReason") || meta.ContainsKey("executionNum")));
             string modelName=null;
@@ -207,7 +355,7 @@ internal static class TurnUsage {
                     modelName=UsageHistory.ReadModelFromTranscript(transcript,artifacts);
                 }
             }
-            if(!Record(folder,id,end,idle,capture,startStep,firstInvocation,serverPid,historyPath,modelName))return false;
+            if(!RecordCore(folder,id,end,idle,capture,startStep,firstInvocation,serverPid,historyPath,modelName,canceled,probe))return false;
             if(onSettled!=null)onSettled();
             return true;
         });
@@ -234,7 +382,10 @@ internal static class TurnUsage {
         catch(OverflowException){return null;}
     }
     // True when this hook commits a new settlement (pending or final).
-    internal static bool Record(string folder,Guid id,bool end,bool idle,Func<Sample> capture,int startStep=-1,bool firstInvocation=true,int serverPid=0,string historyPath=null,string modelName=null){
+    internal static bool Record(string folder,Guid id,bool end,bool idle,Func<Sample> capture,int startStep=-1,bool firstInvocation=true,int serverPid=0,string historyPath=null,string modelName=null,bool canceled=false,Func<Guid,Quota.ConversationRunState> probeConversation=null){
+        return RecordCore(folder,id,end,idle,capture,startStep,firstInvocation,serverPid,historyPath,modelName,canceled,WrapProbe(probeConversation,null));
+    }
+    static bool RecordCore(string folder,Guid id,bool end,bool idle,Func<Sample> capture,int startStep,bool firstInvocation,int serverPid,string historyPath,string modelName,bool canceled,Func<Guid,Quota.ConversationInfo> probeConversation){
         var now=DateTime.UtcNow;
         var cutoff=now.AddDays(-1);
         var json=new JavaScriptSerializer();
@@ -277,6 +428,14 @@ internal static class TurnUsage {
                     continue;
                 }
                 if(!IsTurnActive(peer,peerMtime,now,serverPid))continue;
+                Guid peerId;
+                if(probeConversation!=null && TryParseTurnId(other,out peerId)){
+                    var peerInfo=probeConversation(peerId);
+                    if(ShouldAutoCloseByServerInfo(peer,peerMtime,now,peerInfo)){
+                        TryCloseStaleTurn(other,peerMtime,json,true);
+                        continue;
+                    }
+                }
                 fresh.Shared=true;
                 if(!peer.Shared){
                     peer.Shared=true;
@@ -311,6 +470,9 @@ internal static class TurnUsage {
         if(turn.ServerPid==0)turn.ServerPid=serverPid!=0?serverPid:(after!=null?after.HostPid:0);
         turn.Before=null;
         Write(path,json.Serialize(turn));
+        // When user explicitly canceled before any quota spend occurred, close cleanly and wake
+        // the widget immediately without popping a noisy "no spend observed" card.
+        if(canceled && status!="ok")return true;
         string shortId=id.ToString("N").Substring(0,8);
         string sessionTag="\n会话 "+shortId;
         foreach(string existing in Directory.EnumerateFiles(folder,"*.notice")){
@@ -345,10 +507,14 @@ internal static class TurnUsage {
         }catch(IOException){}catch(UnauthorizedAccessException){}
         return null;
     }
-    internal static bool HasActiveTurn(){return CountActiveTurns(Folder,DateTime.UtcNow,-1)>0;}
-    internal static bool HasActiveTurn(string folder,DateTime utcNow,int currentServerPid=0){return CountActiveTurns(folder,utcNow,currentServerPid)>0;}
-    internal static int CountActiveTurns(){return CountActiveTurns(Folder,DateTime.UtcNow,-1);}
-    internal static int CountActiveTurns(string folder,DateTime utcNow,int currentServerPid=0){
+    internal static bool HasActiveTurn(){return CountActiveTurnsCore(Folder,DateTime.UtcNow,-1,DefaultProbeConversationInfo,null)>0;}
+    internal static bool HasActiveTurn(string folder,DateTime utcNow,int currentServerPid=0){return CountActiveTurnsCore(folder,utcNow,currentServerPid,null,null)>0;}
+    internal static int CountActiveTurns(){return CountActiveTurnsCore(Folder,DateTime.UtcNow,-1,DefaultProbeConversationInfo,null);}
+    internal static int CountActiveTurns(string folder,DateTime utcNow,int currentServerPid=0){return CountActiveTurnsCore(folder,utcNow,currentServerPid,null,null);}
+    internal static int CountActiveTurns(string folder,DateTime utcNow,int currentServerPid,Func<Guid,Quota.ConversationRunState> probeConversation,Func<int> resolveServerPid=null){
+        return CountActiveTurnsCore(folder,utcNow,currentServerPid,WrapProbe(probeConversation,null),resolveServerPid);
+    }
+    internal static int CountActiveTurnsCore(string folder,DateTime utcNow,int currentServerPid,Func<Guid,Quota.ConversationInfo> probeConversation,Func<int> resolveServerPid){
         int count=0;
         try{
             if(!Directory.Exists(folder))return 0;
@@ -362,8 +528,17 @@ internal static class TurnUsage {
                 if(json==null)json=new JavaScriptSerializer();
                 var turn=ReadTurn(path,json);
                 if(turn==null || turn.Closed)continue;
-                if(resolvedPid<0)resolvedPid=turn.ServerPid>0?CurrentServerPid(true):0;
-                if(IsTurnActive(turn,mtime,utcNow,resolvedPid))count++;
+                if(turn.ServerPid>0 && resolvedPid<0)resolvedPid=resolveServerPid!=null?resolveServerPid():CurrentServerPid(true);
+                if(!IsTurnActive(turn,mtime,utcNow,resolvedPid>0?resolvedPid:0))continue;
+                Guid convId;
+                if(probeConversation!=null && TryParseTurnId(path,out convId)){
+                    var info=probeConversation(convId);
+                    if(ShouldAutoCloseByServerInfo(turn,mtime,utcNow,info)){
+                        TryCloseStaleTurn(path,mtime,json,false);
+                        continue;
+                    }
+                }
+                count++;
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}
         return count;

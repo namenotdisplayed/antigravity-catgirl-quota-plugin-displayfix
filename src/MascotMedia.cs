@@ -26,8 +26,14 @@ internal sealed class MascotMedia {
     readonly string folder;
     readonly Dictionary<string,Profile> models;
     readonly ImageSource defaultImage,defaultPressedImage;
-    ImageSource idleImage,pressedImage;
-    bool isPressed;
+    readonly string defaultImageName;
+    ImageSource defaultLowImage;
+    bool defaultLowLoaded;
+    ImageSource idleImage,pressedImage,lowImage;
+    bool lowLoaded;
+    string currentSkinImageName;
+    bool isPressed,isLowWeekly;
+    internal bool IsLowWeekly {get{return isLowWeekly;}}
     readonly Stretch defaultStretch;
     readonly string defaultSound,defaultPressSound;
     readonly Dictionary<string,ImageSource> images=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
@@ -65,8 +71,10 @@ internal sealed class MascotMedia {
         var custom=ReadImage(imageName);
         if(custom==null){imageName="mascot.png";custom=ReadImage(imageName);}
         defaultImage=custom??portrait.Source;
-        defaultPressedImage=ReadPressedImage(custom==null?"character-sheet.png":imageName,defaultImage);
+        defaultImageName=custom==null?"character-sheet.png":imageName;
+        defaultPressedImage=ReadVariantImage(defaultImageName,".pressed.png",defaultImage);
         idleImage=defaultImage;pressedImage=defaultPressedImage;
+        currentSkinImageName=defaultImageName;
         defaultStretch=custom==null?portrait.Stretch:Stretch.Uniform;
         defaultSound=AssetPath(fallback.ClickSound,".wav");
         PressSoundPath=defaultPressSound=AssetPath(fallback.PressSound,".wav");
@@ -125,21 +133,22 @@ internal sealed class MascotMedia {
                 var source=decoder.Frames[0];source.Freeze();
                 string clip=Path.ChangeExtension(path,".clip");
                 image=File.Exists(clip)?(ImageSource)ClipSheet(source,clip):source;
-                if(imageOrder.Count==4)images.Remove(imageOrder.Dequeue());
+                if(imageOrder.Count==12)images.Remove(imageOrder.Dequeue());
                 imageOrder.Enqueue(path);images.Add(path,image);
                 return image;
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}catch(FormatException){}catch(NotSupportedException){}catch(OverflowException){}
         return null;
     }
-    ImageSource ReadPressedImage(string name,ImageSource idle){
-        var sheet=ReadImage(Path.ChangeExtension(name,".pressed.png")) as BitmapSource;
-        if(sheet==null || idle==null)return null;
+    ImageSource ReadVariantImage(string name,string suffix,ImageSource idle){
+        if(string.IsNullOrWhiteSpace(name) || idle==null)return null;
+        var sheet=ReadImage(Path.ChangeExtension(name,suffix)) as BitmapSource;
+        if(sheet==null)return null;
         var group=new DrawingGroup();
         var drawing=idle as DrawingImage;
         var original=drawing==null?null:drawing.Drawing as DrawingGroup;
         if(original!=null && original.ClipGeometry!=null){
-            // Sheet-based portraits share one outline across both expressions.
+            // Sheet-based portraits share one outline across all expressions.
             group.ClipGeometry=original.ClipGeometry;
             group.Children.Add(new ImageDrawing(sheet,new Rect(0,0,sheet.PixelWidth,sheet.PixelHeight)));
         }else{
@@ -153,9 +162,38 @@ internal sealed class MascotMedia {
         }
         var result=new DrawingImage(group);result.Freeze();return result;
     }
+    void EnsureLowImageLoaded(){
+        if(lowLoaded)return;
+        lowLoaded=true;
+        if(selectedCustomKey!=null){lowImage=null;return;}
+        if(ReferenceEquals(idleImage,defaultImage)){
+            if(!defaultLowLoaded){
+                defaultLowLoaded=true;
+                defaultLowImage=ReadVariantImage(defaultImageName,".low.png",defaultImage);
+            }
+            lowImage=defaultLowImage;
+            return;
+        }
+        lowImage=ReadVariantImage(currentSkinImageName,".low.png",idleImage);
+    }
+    void UpdatePortraitSource(){
+        if(isPressed){
+            portrait.Source=pressedImage??idleImage;
+        }else if(isLowWeekly){
+            EnsureLowImageLoaded();
+            portrait.Source=lowImage??idleImage;
+        }else{
+            portrait.Source=idleImage;
+        }
+    }
     internal void SetPressed(bool pressed){
         isPressed=pressed;
-        portrait.Source=pressed?(pressedImage??idleImage):idleImage;
+        UpdatePortraitSource();
+    }
+    internal void SetLowWeekly(bool low){
+        if(isLowWeekly==low)return;
+        isLowWeekly=low;
+        UpdatePortraitSource();
     }
     Profile ProfileFor(string modelId){
         Profile profile=null;
@@ -212,10 +250,12 @@ internal sealed class MascotMedia {
                 if(TryLoadCustomImages(customSkin,out cIdle,out cPressed)){
                     idleImage=cIdle;
                     pressedImage=cPressed??cIdle;
-                    SetPressed(isPressed);
-                    portrait.Stretch=Stretch.Uniform;
+                    lowImage=null;lowLoaded=true;
+                    currentSkinImageName=null;
                     selectedCustomKey=customSkin.Key;
                     selectedPortrait=null;
+                    portrait.Stretch=Stretch.Uniform;
+                    UpdatePortraitSource();
                 }else{
                     customSkin=null;
                 }
@@ -226,11 +266,13 @@ internal sealed class MascotMedia {
             if(selectedCustomKey!=null || skin!=selectedPortrait){
                 var image=skin==null?null:ReadImage(skin.Image);
                 idleImage=image??defaultImage;
-                pressedImage=image==null?defaultPressedImage:ReadPressedImage(skin.Image,image);
-                SetPressed(isPressed);
-                portrait.Stretch=image==null?defaultStretch:Stretch.Uniform;
+                currentSkinImageName=image==null?defaultImageName:skin.Image;
+                pressedImage=image==null?defaultPressedImage:ReadVariantImage(skin.Image,".pressed.png",image);
+                lowImage=null;lowLoaded=false;
                 selectedPortrait=skin;
                 selectedCustomKey=null;
+                portrait.Stretch=image==null?defaultStretch:Stretch.Uniform;
+                UpdatePortraitSource();
             }
         }
         if(profile!=selected){

@@ -8,8 +8,12 @@ internal sealed class QuoteBook {
     const string RevisedQuote="极其极其极其极其极其";
     static readonly string[] builtIn={
         "好模型...", "爵士豪猫...", "你叫谁北美豆包！", "哈！",
-        "如何发明新的化学元素", RevisedQuote, "哦猫猫...", "？！老吴！？"
+        "如何发明新的化学元素", RevisedQuote, "哦猫猫...", "？！老吴！？",
+        "别戳啦，戳我也不会涨额度", "再点一下我就去催谷歌重置！",
+        "五小时一到，又是一条好猫", "额度还够，尽管使唤我！",
+        "思考中……请勿拍打猫头", "在干活了在干活了！"
     };
+    internal static string[] DefaultLines { get { return (string[])builtIn.Clone(); } }
     readonly string path;
     readonly Random random=new Random();
     string[] lines;

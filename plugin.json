@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-catgirl-quota-plugin",
   "displayName": "反重力猫猫插件",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "logo": "assets/logo.png",
-  "description": "在 Windows 版 Antigravity 窗口边缘显示猫猫挂件，支持底边猫耳迷你探头、自定义 PNG 皮肤包、多会话并发审批切窗、统一设置中心、多模型配额与单轮消耗账本。"
+  "description": "在 Windows 版 Antigravity 窗口边缘显示猫猫挂件，支持多模型胶囊页签、每周重置提前提醒、低周额傻化表情、自动语录自适应排版、底边猫耳迷你探头、自定义 PNG 皮肤包、多会话并发切窗、统一设置中心与单轮消耗账本。"
 }

@@ -10,10 +10,17 @@ internal sealed class RefillEvent {
     internal string Id;
     internal string Label;
     internal DateTimeOffset? ResetTime;
+    internal bool IsEarlyReset;
+    internal decimal PreviousFraction;
+    internal decimal NewFraction=1m;
+    internal TimeSpan SavedTime;
 }
 
 internal sealed class RefillMonitor {
     internal const decimal FullThreshold=0.9999m;
+    internal const decimal EarlyJumpThreshold=0.05m;
+    internal static readonly TimeSpan EarlyResetMargin=TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan WeeklyPatrolInterval=TimeSpan.FromMinutes(15);
     static readonly int[] ProbeBackoffSeconds=new[]{8,30,60,120,300,600};
 
     public sealed class TrackedBucket {
@@ -31,6 +38,8 @@ internal sealed class RefillMonitor {
     bool loaded;
     DateTimeOffset? cachedNextProbeGemini;
     DateTimeOffset? cachedNextProbeAll;
+    bool hasDepletedWeeklyGemini,hasDepletedWeeklyAll;
+    DateTimeOffset lastWeeklyCheckUtc=DateTimeOffset.MinValue;
 
     internal RefillMonitor(string statePath=null){
         this.statePath=statePath;
@@ -43,7 +52,12 @@ internal sealed class RefillMonitor {
     void RefreshNextProbeLocked(){
         DateTimeOffset? earliestAll=null;
         DateTimeOffset? earliestGemini=null;
+        bool weeklyAll=false,weeklyGemini=false;
         foreach(var item in buckets.Values){
+            if(item.Depleted && item.PeriodCode==(int)Quota.Period.Weekly){
+                weeklyAll=true;
+                if(!IsThirdParty(item))weeklyGemini=true;
+            }
             DateTimeOffset due;
             if(!item.Depleted || string.IsNullOrEmpty(item.NextProbeUtc) || !Quota.TryReset(item.NextProbeUtc,out due))continue;
             if(!earliestAll.HasValue || due<earliestAll.Value)earliestAll=due;
@@ -51,6 +65,8 @@ internal sealed class RefillMonitor {
         }
         cachedNextProbeAll=earliestAll;
         cachedNextProbeGemini=earliestGemini;
+        hasDepletedWeeklyAll=weeklyAll;
+        hasDepletedWeeklyGemini=weeklyGemini;
     }
 
     static string KeyOf(Quota.Entry entry){
@@ -91,6 +107,7 @@ internal sealed class RefillMonitor {
         if(groups==null || groups.Count==0)return events;
         lock(sync){
             EnsureLoaded();
+            if(now>lastWeeklyCheckUtc)lastWeeklyCheckUtc=now;
             bool dirty=false;
             foreach(var group in groups){
                 if(group==null || group.Entries==null)continue;
@@ -110,6 +127,12 @@ internal sealed class RefillMonitor {
                         buckets[key]=state;
                         dirty=true;
                     }
+                    DateTimeOffset prevReset;
+                    bool hasPrevReset=Quota.TryReset(state.ResetUtc,out prevReset);
+                    bool isEarlyWindow=period==Quota.Period.Weekly && hasPrevReset && now<prevReset.Subtract(EarlyResetMargin);
+                    TimeSpan savedTime=isEarlyWindow?(prevReset-now):TimeSpan.Zero;
+                    decimal prevFraction=state.LastFraction;
+
                     state.Id=entry.Id??"";
                     state.Window=entry.Window??"";
                     state.GroupName=entry.GroupName??"";
@@ -118,6 +141,22 @@ internal sealed class RefillMonitor {
                     if(fraction<FullThreshold){
                         bool resetChanged=!string.Equals(state.ResetUtc,resetIso,StringComparison.Ordinal);
                         bool newlyDepleted=!state.Depleted;
+                        // Detect a weekly quota reset even when the user already spent a little after reset
+                        // (e.g., weekly quota jumped from 25% -> 96% before we observed 100%).
+                        if(period==Quota.Period.Weekly && state.Depleted && fraction-prevFraction>=EarlyJumpThreshold){
+                            events.Add(new RefillEvent{
+                                Period=period,
+                                Id=state.Id,
+                                Label=label,
+                                ResetTime=hasReset?(DateTimeOffset?)parsedReset:null,
+                                IsEarlyReset=isEarlyWindow,
+                                PreviousFraction=prevFraction,
+                                NewFraction=fraction,
+                                SavedTime=savedTime
+                            });
+                            if(resetIso!="")state.LastNotifiedReset=resetIso;
+                            dirty=true;
+                        }
                         if(newlyDepleted || state.LastFraction!=fraction || resetChanged)dirty=true;
                         state.Depleted=true;
                         state.LastFraction=fraction;
@@ -137,15 +176,20 @@ internal sealed class RefillMonitor {
                         }
                     }else{
                         // Suppress only intra-window jitter before the already-notified reset boundary;
-                        // once the reset time passes, advances, or is cleared upon refill, always notify.
-                        bool duplicate=resetIso!="" && hasReset && now<parsedReset &&
+                        // a real >=5% jump back to 100% (e.g., an in-place Google bonus reset) or a new/cleared resetTime always notifies.
+                        bool significantJump=fraction-prevFraction>=EarlyJumpThreshold;
+                        bool duplicate=resetIso!="" && hasReset && now<parsedReset && !significantJump &&
                             string.Equals(state.LastNotifiedReset,resetIso,StringComparison.Ordinal);
                         if(state.Depleted && !duplicate){
                             events.Add(new RefillEvent{
                                 Period=period,
                                 Id=state.Id,
                                 Label=label,
-                                ResetTime=hasReset?(DateTimeOffset?)parsedReset:null
+                                ResetTime=hasReset?(DateTimeOffset?)parsedReset:null,
+                                IsEarlyReset=isEarlyWindow,
+                                PreviousFraction=prevFraction,
+                                NewFraction=fraction,
+                                SavedTime=savedTime
                             });
                             if(resetIso!="")state.LastNotifiedReset=resetIso;
                             dirty=true;
@@ -193,6 +237,68 @@ internal sealed class RefillMonitor {
             }
             if(dirty){RefreshNextProbeLocked();SaveLocked();}
         }
+    }
+
+    internal bool ShouldProbeWeeklyReset(DateTimeOffset now,bool includeAllModels=true){
+        lock(sync){
+            EnsureLoaded();
+            bool hasWeekly=includeAllModels?hasDepletedWeeklyAll:hasDepletedWeeklyGemini;
+            if(!hasWeekly)return false;
+            return lastWeeklyCheckUtc==DateTimeOffset.MinValue || now-lastWeeklyCheckUtc>=WeeklyPatrolInterval;
+        }
+    }
+
+    internal void MarkWeeklyProbeStarted(DateTimeOffset now){
+        lock(sync){
+            if(now>lastWeeklyCheckUtc)lastWeeklyCheckUtc=now;
+        }
+    }
+
+    internal static string FormatPercentValue(decimal fraction){
+        decimal pct=Math.Max(0m,Math.Min(100m,fraction*100m));
+        if(pct>0m && pct<0.01m)return "<0.01%";
+        if(pct<100m && pct>99.99m)return ">99.99%";
+        return pct.ToString("0.##",CultureInfo.InvariantCulture)+"%";
+    }
+
+    internal static string FormatSavedSpan(TimeSpan saved){
+        if(saved<TimeSpan.FromHours(1))return "";
+        long hours=(long)Math.Floor(saved.TotalHours);
+        long days=hours/24;
+        long remHours=hours%24;
+        if(days>0)return remHours>0?(days+" 天 "+remHours+" 小时"):(days+" 天");
+        return hours+" 小时";
+    }
+
+    internal static string FormatWeeklyResetToastTitle(List<RefillEvent> events){
+        bool early=events!=null && events.Any(e=>e.IsEarlyReset);
+        return early?"反重力猫猫 · 收到每周额度重置！":"反重力猫猫 · 每周额度已重置！";
+    }
+
+    internal static string FormatWeeklyResetToastBody(List<RefillEvent> events){
+        if(events==null || events.Count==0)return "收到每周额度重置，快回来火力全开吧～";
+        bool early=events.Any(e=>e.IsEarlyReset);
+        if(events.Count==1){
+            var e=events[0];
+            string jump=FormatPercentValue(e.PreviousFraction)+" → "+FormatPercentValue(e.NewFraction);
+            string saved=e.IsEarlyReset?FormatSavedSpan(e.SavedTime):"";
+            string extra=saved!=""?("，比原计划提前 "+saved):"";
+            return e.Label+(early?"已提前重置":"已重置")+"（"+jump+extra+"），快回来火力全开吧～";
+        }
+        string names=string.Join("、",events.Select(e=>e.Label).Distinct().ToArray());
+        return names+(early?"已收到官方提前重置，快回来火力全开吧～":"已重置恢复，快回来火力全开吧～");
+    }
+
+    internal static string FormatWeeklyResetBubbleText(List<RefillEvent> events){
+        bool early=events!=null && events.Any(e=>e.IsEarlyReset);
+        string title=early?"收到每周额度重置！":"每周额度已重置！";
+        if(events==null || events.Count==0)return title;
+        if(events.Count==1){
+            var e=events[0];
+            return title+"\n"+e.Label+" "+FormatPercentValue(e.PreviousFraction)+" → "+FormatPercentValue(e.NewFraction);
+        }
+        string names=string.Join("、",events.Select(e=>e.Label).Distinct().ToArray());
+        return title+"\n"+names+"已重置恢复";
     }
 
     internal static string FormatToastTitle(List<RefillEvent> events){

@@ -82,6 +82,8 @@ internal static class Program {
                 if(Quota.TryReset(e.RawReset,out reset)){
                     sb.Append(" (").Append(BalanceCard.Remaining(reset-now))
                       .Append(", 重置时间 ").Append(reset.ToLocalTime().ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture)).Append(")");
+                }else if(e.Fraction.HasValue && e.Fraction.Value>=RefillMonitor.FullThreshold && item.Cycle!=Quota.Period.Other){
+                    sb.Append(" (满额，使用后开始计时)");
                 }
                 sb.AppendLine();
             }
@@ -141,7 +143,7 @@ internal static class Program {
                 balance.Groups=Quota.Groups(json,includeAll);
                 return balance.Groups.Count==0?"服务未返回可显示的套餐额度。":null;
             });
-            if(balance.Error==null && balance.Groups!=null && widget!=null)widget.ObserveQuota(balance.Groups);
+            if(balance.Error==null && balance.Groups!=null && widget!=null)widget.ObserveQuota(balance.Groups,includeAll);
         }catch(Exception){balance.Error="读取套餐额度失败。";}
         return balance;
     }
@@ -168,7 +170,7 @@ internal static class Program {
                             var options=req.ContainsKey("params") ? req["params"] as Dictionary<string,object>:null;
                             var v=options!=null && options.ContainsKey("protocolVersion")?Convert.ToString(options["protocolVersion"]):"";
                             if(v!="2024-11-05" && v!="2025-03-26" && v!="2025-06-18" && v!="2025-11-25") v="2025-11-25";
-                            result=new {protocolVersion=v,capabilities=new {tools=new {}},serverInfo=new {name="antigravity-catgirl-quota-plugin",version="0.7.0"}};
+                            result=new {protocolVersion=v,capabilities=new {tools=new {}},serverInfo=new {name="antigravity-catgirl-quota-plugin",version="0.8.0"}};
                             break;
                         case "ping": result=new {};break;
                         case "tools/list": result=ListTools(); break;

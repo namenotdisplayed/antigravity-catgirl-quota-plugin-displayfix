@@ -52,14 +52,18 @@ internal static class ApprovalPrompt {
     internal static bool IsWaiting(IntPtr window){return ReadWindow(window).Waiting;}
     internal static WindowState ReadWindow(IntPtr window){
         var state=new WindowState();
+        if(window==IntPtr.Zero)return state;
         var root=AutomationElement.FromHandle(window);
+        if(root==null)return state;
         var condition=new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button);
         var yes=new List<AutomationElement>();var no=new List<AutomationElement>();
         var cache=new CacheRequest();
         cache.Add(AutomationElement.NameProperty);cache.Add(AutomationElement.IsOffscreenProperty);
         cache.Add(AutomationElement.IsEnabledProperty);cache.Add(AutomationElement.BoundingRectangleProperty);
         using(cache.Activate()){
-            foreach(AutomationElement button in root.FindAll(TreeScope.Descendants,condition)){
+            var found=root.FindAll(TreeScope.Descendants,condition);
+            if(found==null)return state;
+            foreach(AutomationElement button in found){
                 var props=button.Cached;
                 if(props.IsOffscreen || !props.IsEnabled || props.BoundingRectangle.IsEmpty)continue;
                 string model=ModelSelectorEvents.ModelName(props.Name);

@@ -46,8 +46,15 @@ internal static class QuoteAudit {
                 ((DispatcherTimer)field("tick")).Stop();
                 var cat=(Button)((Canvas)widget.Child).Children[0];
                 var book=(QuoteBook)field("quotes");
-                var defaults=new[]{"好模型...","爵士豪猫...","你叫谁北美豆包！","哈！","如何发明新的化学元素",revised,"哦猫猫...","？！老吴！？"};
+                var defaults=new[]{
+                    "好模型...","爵士豪猫...","你叫谁北美豆包！","哈！","如何发明新的化学元素",revised,"哦猫猫...","？！老吴！？",
+                    "别戳啦，戳我也不会涨额度","再点一下我就去催谷歌重置！","五小时一到，又是一条好猫","额度还够，尽管使唤我！",
+                    "思考中……请勿拍打猫头","在干活了在干活了！"
+                };
                 Check(book.Lines.SequenceEqual(defaults),"Incorrect starter quotes");
+                var copy=QuoteBook.DefaultLines;
+                copy[0]="mutated";
+                Check(QuoteBook.DefaultLines.SequenceEqual(defaults),"DefaultLines must return a defensive copy");
                 var settingsItem=cat.ContextMenu.Items.OfType<MenuItem>().Single(m=>Equals(m.Header,"设置中心…"));
                 settingsItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 var sw=(SettingsWindow)field("settingsWindow");
@@ -85,12 +92,25 @@ internal static class QuoteAudit {
                 Check(deadline>=beforeClose+TimeSpan.FromSeconds(1) && deadline<=clock.Elapsed+TimeSpan.FromSeconds(1),"Manual close arms exactly one second");
                 Click(cat);Check((bool)field("quoteBubble") && ((TextBlock)field("message")).Text=="新的一句！","Quick reopen uses the edited list");
                 var message=(TextBlock)field("message");
-                Check(message.FontFamily.Source=="SimSun" && message.FontSize==23 && message.FontWeight==FontWeights.Bold && message.Foreground.ToString()=="#FF283870","Quote uses large bold indigo Song type");
+                Check(message.FontFamily==BalanceCard.QuoteFont && message.FontSize>28 && message.FontWeight==FontWeights.Bold && message.Foreground.ToString()=="#FF283870",
+                    "Quote uses bold Heiti auto-fit typography that generously fills the oval bubble");
+                double shortLh,longLh;
+                double shortSz=BalanceCard.FitQuoteFontSize(BalanceCard.SplitQuoteLines("哈！"),false,out shortLh);
+                double midSz=BalanceCard.FitQuoteFontSize(BalanceCard.SplitQuoteLines("爵士豪猫..."),false,out longLh);
+                string[] commaSplit=BalanceCard.SplitQuoteLines("别戳啦，戳我也不会涨额度");
+                double longSz=BalanceCard.FitQuoteFontSize(commaSplit,false,out longLh);
+                Check(shortSz>midSz && midSz>longSz && shortSz>=48 && longSz>=18 && commaSplit.SequenceEqual(new[]{"别戳啦，","戳我也不会涨额度"}),
+                    "Elliptical auto-fit scales short quotes larger, splits semantically at punctuation, and keeps long quotes crisp");
+                Check(BalanceCard.SplitQuoteLines("爵士豪猫...").Length==1 && BalanceCard.SplitQuoteLines("在干活了在干活了！").SequenceEqual(new[]{"在干活了","在干活了！"}),
+                    "Visual-unit line breaking keeps narrow-ellipsis phrases on 1 line and balances symmetric phrases");
                 book.Save(new[]{"新的一句！","另一句！"});
                 Click(cat);
                 Check(!(bool)field("expanded") && ((UIElement)field("bubble")).Visibility==Visibility.Collapsed,"Clicking a visible quote must only close it");
                 Click(cat);Check((bool)field("balanceBubble"),"First click after closing a quote must show quota");
-                Check(message.FontSize==14 && message.FontWeight==FontWeights.Normal,"Quote typography must not carry into balance notices");
+                var contentBox=(Viewbox)field("bubbleContent");
+                Check(message.FontFamily==BalanceCard.BubbleFont && message.FontSize==14 && message.FontWeight==FontWeights.Normal &&
+                      Math.Abs(contentBox.Width-BalanceCard.ContentWidth)<0.1 && Math.Abs(contentBox.MaxHeight-83)<0.1,
+                    "Quote typography and expanded bubble bounds must not carry into balance notices");
                 Click(cat);
                 // Move the open window into the past to exercise expiry without sleeping.
                 t.GetField("quoteDeadline",Private).SetValue(widget,TimeSpan.FromTicks(1));
@@ -105,7 +125,7 @@ internal static class QuoteAudit {
                 Click(cat);Check((bool)field("balanceBubble"),"Quota follows an expired quote");
                 book.Save(new[]{"请求老大批准中..."});
                 Click(cat);Click(cat);
-                Check((bool)field("quoteBubble") && ((Viewbox)field("bubbleContent")).Child==message && message.Text=="请求老大批准中...","Custom quote matching approval text must stay a plain quote");
+                Check((bool)field("quoteBubble") && ((Viewbox)field("bubbleContent")).Child==message && message.Text.Replace("\n","")=="请求老大批准中...","Custom quote matching approval text must stay a plain quote");
                 book.Save(new string[0]);
                 Click(cat);Click(cat);
                 Check((bool)field("balanceBubble") && new QuoteBook(path).Pick()==null,"Empty list must keep showing quota across restarts");

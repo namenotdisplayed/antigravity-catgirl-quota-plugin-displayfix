@@ -122,8 +122,13 @@ internal static class V07Audit {
         string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-ui-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         try{
-            // Persist new AlertSettings fields
+            // Default MiniPeek must be off for fresh installs and legacy alerts.txt without miniPeek key
             string alertsFile=System.IO.Path.Combine(dir,"alerts.txt");
+            Check(!AlertSettings.Load(alertsFile).MiniPeek,"MiniPeek defaults to false on fresh install");
+            File.WriteAllText(alertsFile,"refillToast=1\r\napprovalAlert=1\r\nworkingPulse=1\r\nshowAllModels=0\r\n");
+            Check(!AlertSettings.Load(alertsFile).MiniPeek,"MiniPeek defaults to false when upgrading legacy alerts.txt");
+
+            // Persist new AlertSettings fields
             var cfg=new AlertSettings{MiniPeek=true,MultiSession=false,ShowAllModels=true};
             cfg.Save(alertsFile);
             var reloaded=AlertSettings.Load(alertsFile);
@@ -208,10 +213,593 @@ internal static class V07Audit {
         }
     }
 
+    static void TestCancelTurnAndSelfHealing(){
+        // 1. ParseConversationRunState handles all official run states cleanly.
+        Check(Quota.ParseConversationRunState("{\"state\":{\"runState\":\"RUN_STATE_RUNNING\"}}")==Quota.ConversationRunState.Running,"parses RUN_STATE_RUNNING");
+        Check(Quota.ParseConversationRunState("{\"state\":{\"runState\":\"RUN_STATE_IDLE\"}}")==Quota.ConversationRunState.Idle,"parses RUN_STATE_IDLE");
+        Check(Quota.ParseConversationRunState("{\"conversation\":{\"state\":{\"runState\":\"RUN_STATE_CANCELLING\"}}}")==Quota.ConversationRunState.CanceledOrMissing,"parses nested RUN_STATE_CANCELLING");
+        Check(Quota.ParseConversationRunState("{\"state\":{}}")==Quota.ConversationRunState.Unknown,"missing runState returns Unknown");
+
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-cancel-"+Guid.NewGuid().ToString("N"));
+        string fakeHome=System.IO.Path.Combine(dir,"home");
+        string turnsDir=System.IO.Path.Combine(dir,"turns");
+        Directory.CreateDirectory(turnsDir);
+        try{
+            var id1=Guid.NewGuid();
+            string transcript1=System.IO.Path.Combine(fakeHome,".gemini","antigravity","brain",id1.ToString("D"),"transcript.jsonl");
+            Func<TurnUsage.Sample> makeSample=()=>{
+                var s=new TurnUsage.Sample{HostPid=1234};
+                s.Buckets.Add(new TurnUsage.Bucket{Id="gemini-5h",Window="5h",Label="Five hour",Reset="2026-12-08T00:00:00Z",GroupName="Gemini",Percent=true,Value=90m});
+                return s;
+            };
+            int settled=0;
+            // Start turn
+            string startJson=string.Format("{{\"conversationId\":\"{0}\",\"transcriptPath\":\"{1}\",\"invocationNum\":0,\"initialNumSteps\":1}}",
+                id1.ToString("D"),transcript1.Replace("\\","\\\\"));
+            TurnUsage.ProcessHook(startJson,false,turnsDir,fakeHome,makeSample,fn=>fn(),()=>{settled++;},1234,null,null);
+            Check(TurnUsage.CountActiveTurns(turnsDir,DateTime.UtcNow,1234,null)==1,"started turn is active");
+
+            // 2. Stop hook with USER_CANCELED (even with fullyIdle:false) immediately closes turn and suppresses empty noise notice.
+            string cancelJson=string.Format("{{\"conversationId\":\"{0}\",\"transcriptPath\":\"{1}\",\"terminationReason\":\"USER_CANCELED\",\"fullyIdle\":false}}",
+                id1.ToString("D"),transcript1.Replace("\\","\\\\"));
+            bool committed=TurnUsage.ProcessHook(cancelJson,true,turnsDir,fakeHome,makeSample,fn=>fn(),()=>{settled++;},1234,null,null);
+            Check(committed && settled==1,"USER_CANCELED signals settlement immediately to clear working state");
+            Check(TurnUsage.CountActiveTurns(turnsDir,DateTime.UtcNow,1234,null)==0,"USER_CANCELED closes turn immediately");
+            Check(Directory.GetFiles(turnsDir,"*.notice").Length==0,"zero-spend USER_CANCELED suppresses noisy empty notice");
+
+            // 3. Orphaned turn when Stop hook never fired (user clicked stop mid-generation):
+            //    Within 2.5s startup grace, Idle does not prematurely close; after grace, Idle auto-closes!
+            var id2=Guid.NewGuid();
+            string t2Path=System.IO.Path.Combine(turnsDir,id2.ToString("N")+".turn");
+            File.WriteAllText(t2Path,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":1,\"ServerPid\":1234}");
+            var mtime=File.GetLastWriteTimeUtc(t2Path);
+            Check(TurnUsage.CountActiveTurns(turnsDir,mtime.AddSeconds(1.0),1234,cid=>Quota.ConversationRunState.Idle)==1,
+                "within startup grace window, Idle does not prematurely close fresh turn");
+            Check(TurnUsage.CountActiveTurns(turnsDir,mtime.AddSeconds(4.0),1234,cid=>Quota.ConversationRunState.Idle)==0,
+                "after startup grace window, Idle auto-closes orphaned canceled turn");
+            Check(File.ReadAllText(t2Path).Contains("\"Closed\":true"),"orphaned turn file is persisted as Closed:true");
+
+            // 4. Waiting=true turn (legitimately awaiting background task) is NOT closed on Idle, but IS closed on CanceledOrMissing (404/CANCELLING).
+            var id3=Guid.NewGuid();
+            string t3Path=System.IO.Path.Combine(turnsDir,id3.ToString("N")+".turn");
+            File.WriteAllText(t3Path,"{\"Before\":null,\"Shared\":false,\"Waiting\":true,\"Closed\":false,\"StartStep\":1,\"ServerPid\":1234}");
+            var m3=File.GetLastWriteTimeUtc(t3Path);
+            Check(TurnUsage.CountActiveTurns(turnsDir,m3.AddSeconds(10.0),1234,cid=>Quota.ConversationRunState.Idle)==1,
+                "Waiting=true turn survives Idle while background task runs");
+            Check(TurnUsage.CountActiveTurns(turnsDir,m3.AddSeconds(10.0),1234,cid=>Quota.ConversationRunState.CanceledOrMissing)==0,
+                "Waiting=true turn auto-closes on CanceledOrMissing (404 / CANCELLING)");
+
+            // 5. Orphaned canceled peer turn does NOT poison a newly started conversation as Shared (false parallel).
+            var deadPeer=Guid.NewGuid();
+            var freshConv=Guid.NewGuid();
+            string deadPath=System.IO.Path.Combine(turnsDir,deadPeer.ToString("N")+".turn");
+            File.WriteAllText(deadPath,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":1,\"ServerPid\":1234}");
+            File.SetLastWriteTimeUtc(deadPath,DateTime.UtcNow.AddSeconds(-15));
+            TurnUsage.Record(turnsDir,freshConv,false,true,makeSample,1,true,1234,null,null,false,
+                cid=>cid==deadPeer?Quota.ConversationRunState.CanceledOrMissing:Quota.ConversationRunState.Running);
+            string freshJson=File.ReadAllText(System.IO.Path.Combine(turnsDir,freshConv.ToString("N")+".turn"));
+            Check(freshJson.Contains("\"Shared\":false") && freshJson.Contains("gemini-5h"),
+                "starting a new conversation after a canceled orphan peer keeps clean baseline instead of false Shared=true");
+        }finally{
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void TestAuditHardening(){
+        // 1. First spend on a 100% unstarted rolling bucket (RawReset "" -> timestamp) must compute exact spend, not false "reset".
+        var fullBefore=new TurnUsage.Sample{HostPid=77};
+        fullBefore.Buckets.Add(new TurnUsage.Bucket{Id="3p-5h",Window="5h",Label="Five Hour",GroupName="Claude and GPT models",Percent=true,Value=100m,Reset=""});
+        fullBefore.Buckets.Add(new TurnUsage.Bucket{Id="3p-weekly",Window="weekly",Label="Weekly",GroupName="Claude and GPT models",Percent=true,Value=100m,Reset=""});
+        var afterFirstUse=new TurnUsage.Sample{HostPid=77};
+        afterFirstUse.Buckets.Add(new TurnUsage.Bucket{Id="3p-5h",Window="5h",Label="Five Hour",GroupName="Claude and GPT models",Percent=true,Value=96m,Reset="2030-01-02T15:00:00Z"});
+        afterFirstUse.Buckets.Add(new TurnUsage.Bucket{Id="3p-weekly",Window="weekly",Label="Weekly",GroupName="Claude and GPT models",Percent=true,Value=99m,Reset="2030-01-08T15:00:00Z"});
+        string st;List<UsageHistory.BucketDelta> deltas;
+        string diff=TurnUsage.Analyze(new TurnUsage.Turn{Before=fullBefore},afterFirstUse,out st,out deltas);
+        Check(st=="ok" && deltas.Count==2 && deltas[0].Used==4m && deltas[1].Used==1m && diff.Contains("Claude/GPT 五小时 · 4%"),
+            "first spend on 100% unstarted bucket computes exact delta instead of false reset");
+        // Non-full bucket without prior resetTime must still reject unexpected new resetTime.
+        fullBefore.Buckets[0].Value=80m;
+        afterFirstUse.Buckets[0].Value=76m;
+        string st2;List<UsageHistory.BucketDelta> deltas2;
+        TurnUsage.Analyze(new TurnUsage.Turn{Before=fullBefore},afterFirstUse,out st2,out deltas2);
+        Check(deltas2.Count==1 && deltas2[0].Id=="3p-weekly","partial bucket without prior resetTime still guards against reset mismatch");
+
+        // 2. BalanceCard renders "满额 · 使用后开始计时" for 100% Claude buckets without resetTime while staying <= 86px tall.
+        var gGem=new Quota.Group{Name="Gemini Models"};
+        gGem.Entries.Add(new Quota.Entry{Id="gemini-5h",Window="5h",Label="Five Hour",GroupName="Gemini Models",Value="94%",Remaining=94m,Fraction=0.94m,RawReset="2030-01-02T15:00:00Z"});
+        gGem.Entries.Add(new Quota.Entry{Id="gemini-weekly",Window="weekly",Label="Weekly",GroupName="Gemini Models",Value="88%",Remaining=88m,Fraction=0.88m,RawReset="2030-01-08T15:00:00Z"});
+        var gClaude=new Quota.Group{Name="Claude and GPT models"};
+        gClaude.Entries.Add(new Quota.Entry{Id="3p-5h",Window="5h",Label="Five Hour",GroupName="Claude and GPT models",Value="100%",Remaining=100m,Fraction=1m,RawReset=""});
+        gClaude.Entries.Add(new Quota.Entry{Id="3p-weekly",Window="weekly",Label="Weekly",GroupName="Claude and GPT models",Value="100%",Remaining=100m,Fraction=1m,RawReset=""});
+        var both=new List<Quota.Group>{gGem,gClaude};
+        var claudeCard=BalanceCard.Build(both,"Claude Opus 5.5");
+        Check(claudeCard.SelectedGroupIndex==1,"Claude active model selects Claude tab");
+        var claudeBody=(StackPanel)claudeCard.Children[1];
+        Check(claudeBody.Children.OfType<TextBlock>().Count(t=>t.Text=="满额 · 使用后开始计时")==2,
+            "100% 5h and weekly Claude buckets without resetTime display friendly unstarted hint");
+        claudeCard.Measure(new Size(BalanceCard.ContentWidth,double.PositiveInfinity));
+        Check(claudeCard.DesiredSize.Height<=86,"full-hint Claude card stays compact (<=86px)");
+        string mcpSummary=Program.FormatQuotaSummary(both,DateTimeOffset.UtcNow);
+        Check(mcpSummary.Contains("100% (满额，使用后开始计时)"),"MCP summary annotates unstarted 100% rolling buckets");
+
+        // 3. CountActiveTurns lazily resolves ServerPid and filters dead ServerPid even when an earlier .turn file has ServerPid=0.
+        string turnDir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-pidorder-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(turnDir);
+        try{
+            string firstZero=System.IO.Path.Combine(turnDir,"00000000000000000000000000000001.turn");
+            string secondDead=System.IO.Path.Combine(turnDir,"00000000000000000000000000000002.turn");
+            File.WriteAllText(firstZero,"{\"Closed\":false,\"Waiting\":false,\"ServerPid\":0}");
+            File.WriteAllText(secondDead,"{\"Closed\":false,\"Waiting\":false,\"ServerPid\":999999}");
+            int resolveCalls=0;
+            int activeCount=TurnUsage.CountActiveTurns(turnDir,DateTime.UtcNow,-1,null,()=>{resolveCalls++;return 12345;});
+            Check(activeCount==1 && resolveCalls==1,
+                "dead ServerPid turn after a ServerPid=0 turn lazily resolves live PID once and filters out stale turn");
+        }finally{if(Directory.Exists(turnDir))Directory.Delete(turnDir,true);}
+
+        // 4. Widget.Query resets stale quoteBubble 23pt Bold font & approval/usage flags, and mini pill follows active model.
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-query-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            using(var widget=new Widget(null,w=>new Quota.Balance{Groups=both},System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                type.GetField("shown",Private).SetValue(widget,true);
+
+                // Show an auto-fit bold quote, then invoke Query() directly -> font, bounds & flags must reset cleanly.
+                type.GetMethod("ShowQuote",Private).Invoke(widget,new object[]{"测试台词"});
+                var msg=(TextBlock)type.GetField("message",Private).GetValue(widget);
+                Check(msg.FontSize>28 && msg.FontFamily==BalanceCard.QuoteFont && (bool)type.GetField("quoteBubble",Private).GetValue(widget),"ShowQuote sets enlarged bold quoteBubble");
+                type.GetField("usageBubble",Private).SetValue(widget,true);
+                type.GetField("approvalBubble",Private).SetValue(widget,true);
+                type.GetMethod("Query",Private).Invoke(widget,null);
+                Check(Math.Abs(msg.FontSize-14)<0.1 && msg.FontFamily==BalanceCard.BubbleFont && msg.FontWeight==FontWeights.Normal &&
+                      !(bool)type.GetField("quoteBubble",Private).GetValue(widget) &&
+                      !(bool)type.GetField("usageBubble",Private).GetValue(widget) &&
+                      !(bool)type.GetField("approvalBubble",Private).GetValue(widget),
+                    "Query() resets quoteBubble typography and clears stale usage/approval bubble flags");
+
+                // Mini quota pill tracks active model group when ShowAllModels returns multiple groups.
+                var pillText=(TextBlock)type.GetField("miniQuotaText",Private).GetValue(widget);
+                widget.HandleQuotaGroups(both);
+                Check(pillText.Text=="94% | 88%","mini pill defaults to Gemini group");
+                widget.SetSelectedModel("Claude Opus 5.5");
+                Check(pillText.Text=="100% | 100%","mini pill switches to Claude group when active model changes to Claude");
+                widget.SetSelectedModel("Gemini 4 Neon XHigh");
+                Check(pillText.Text=="94% | 88%","mini pill switches back to Gemini when active model changes to Gemini");
+            }
+        }finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
+
+        // 5. Large PNG (>1024px) imports safely via WIC downscaled decode while reporting true original dimensions.
+        string bigDir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-bigpng-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(bigDir);
+        try{
+            string bigPng=WritePaddedPng(System.IO.Path.Combine(bigDir,"big.png"),1400,1200,200,100,1199,1099,Colors.CornflowerBlue);
+            string err;
+            var imported=CustomSkins.ImportPng(System.IO.Path.Combine(bigDir,"skins"),"大图测试",bigPng,null,"",out err);
+            Check(imported!=null && err==null && imported.SourceWidth==1400 && imported.SourceHeight==1200 &&
+                  imported.CroppedWidth<=512 && imported.CroppedHeight<=512,
+                "large PNG downscales during decode while recording exact original source dimensions");
+        }finally{if(Directory.Exists(bigDir))Directory.Delete(bigDir,true);}
+    }
+
+    static List<Quota.Group> MakeQuotaPair(decimal fiveHour,string fiveReset,decimal weekly,string weekReset,bool include3p=false,decimal tpWeekly=1m,string tpWeekReset=""){
+        var g=new Quota.Group{Name="Gemini Models"};
+        g.Entries.Add(new Quota.Entry{Id="gemini-5h",Window="5h",Label="Five Hour",GroupName="Gemini Models",Value=RefillMonitor.FormatPercentValue(fiveHour),Remaining=fiveHour*100m,Fraction=fiveHour,RawReset=fiveReset});
+        g.Entries.Add(new Quota.Entry{Id="gemini-weekly",Window="weekly",Label="Weekly",GroupName="Gemini Models",Value=RefillMonitor.FormatPercentValue(weekly),Remaining=weekly*100m,Fraction=weekly,RawReset=weekReset});
+        var list=new List<Quota.Group>{g};
+        if(include3p){
+            var tp=new Quota.Group{Name="Claude and GPT models"};
+            tp.Entries.Add(new Quota.Entry{Id="3p-weekly",Window="weekly",Label="Weekly",GroupName="Claude and GPT models",Value=RefillMonitor.FormatPercentValue(tpWeekly),Remaining=tpWeekly*100m,Fraction=tpWeekly,RawReset=tpWeekReset});
+            list.Add(tp);
+        }
+        return list;
+    }
+
+    static void TestWeeklyQuotaResetAlert(){
+        var t0=new DateTimeOffset(2030,5,1,10,0,0,TimeSpan.Zero);
+        string r5h=t0.AddHours(3).ToString("o");
+        string rWk=t0.AddDays(5).ToString("o");
+
+        // 1. Surprise global early weekly reset (35% -> 100%, omitted resetTime) 4+ days before scheduled reset.
+        var mon=new RefillMonitor();
+        Check(mon.Observe(MakeQuotaPair(0.80m,r5h,0.35m,rWk),t0).Count==0,"depletion records baseline");
+        Check(!mon.ShouldProbeWeeklyReset(t0.AddMinutes(10),false),"weekly patrol waits 15 min after recent Observe");
+        Check(mon.ShouldProbeWeeklyReset(t0.AddMinutes(16),false),"weekly patrol triggers after 15 min when weekly < 100%");
+        mon.MarkWeeklyProbeStarted(t0.AddMinutes(16));
+        Check(!mon.ShouldProbeWeeklyReset(t0.AddMinutes(25),false),"MarkWeeklyProbeStarted backs off patrol another 15 min");
+
+        var earlyFull=mon.Observe(MakeQuotaPair(0.80m,r5h,1.0m,""),t0.AddHours(2));
+        Check(earlyFull.Count==1 && earlyFull[0].Period==Quota.Period.Weekly && earlyFull[0].IsEarlyReset &&
+              earlyFull[0].PreviousFraction==0.35m && earlyFull[0].NewFraction==1m && earlyFull[0].SavedTime.TotalDays>=4.0,
+            "early global weekly reset to 100% sets IsEarlyReset, jump fractions, and SavedTime");
+        string toastTitle=RefillMonitor.FormatWeeklyResetToastTitle(earlyFull);
+        string toastBody=RefillMonitor.FormatWeeklyResetToastBody(earlyFull);
+        Check(toastTitle.Contains("收到每周额度重置") && toastBody.Contains("35% → 100%") && toastBody.Contains("提前 4 天"),
+            "early weekly reset toast highlights jump and saved time");
+        Check(mon.Observe(MakeQuotaPair(0.80m,r5h,1.0m,""),t0.AddHours(2).AddMinutes(1)).Count==0,
+            "repeat 100% read does not double-notify");
+        Check(!mon.ShouldProbeWeeklyReset(t0.AddHours(3),false),"full weekly bucket stops 15-min patrol");
+
+        // 2. Early weekly reset caught after user already spent a little (25% -> 96% with new resetTime).
+        var mon2=new RefillMonitor();
+        mon2.Observe(MakeQuotaPair(0.70m,r5h,0.25m,rWk),t0);
+        var partialJump=mon2.Observe(MakeQuotaPair(0.65m,r5h,0.96m,t0.AddDays(7).ToString("o")),t0.AddHours(4));
+        Check(partialJump.Count==1 && partialJump[0].IsEarlyReset && partialJump[0].PreviousFraction==0.25m && partialJump[0].NewFraction==0.96m,
+            "early weekly reset detected even when observed at 96% after slight usage");
+        Check(mon2.Observe(MakeQuotaPair(0.60m,r5h,0.94m,t0.AddDays(7).ToString("o")),t0.AddHours(4).AddMinutes(5)).Count==0,
+            "subsequent spend after partial-jump detection never re-triggers");
+        // Small noise jitter (+0.3%) must NOT trigger false alarm.
+        Check(mon2.Observe(MakeQuotaPair(0.60m,r5h,0.943m,t0.AddDays(7).ToString("o")),t0.AddHours(4).AddMinutes(6)).Count==0,
+            "tiny upward rounding jitter does not trigger false weekly reset");
+
+        // 3. In-place bonus reset back to 100% with identical resetTime still notifies if real >=5% jump occurred.
+        var mon3=new RefillMonitor();
+        string sameCycle=t0.AddDays(6).ToString("o");
+        mon3.Observe(MakeQuotaPair(0.90m,r5h,0.50m,t0.AddMinutes(-5).ToString("o")),t0.AddMinutes(-10));
+        Check(mon3.Observe(MakeQuotaPair(0.90m,r5h,1.0m,sameCycle),t0).Count==1,"cycle refill records LastNotifiedReset");
+        mon3.Observe(MakeQuotaPair(0.90m,r5h,0.40m,sameCycle),t0.AddHours(3));
+        var inPlace=mon3.Observe(MakeQuotaPair(0.90m,r5h,1.0m,sameCycle),t0.AddHours(5));
+        Check(inPlace.Count==1 && inPlace[0].IsEarlyReset,"in-place early bonus reset (>=5% jump) overrides intra-window dedup");
+
+        // 4. 3P-only weekly depletion respects includeAllModels=false on patrol.
+        var mon3p=new RefillMonitor();
+        mon3p.Observe(MakeQuotaPair(1.0m,"",1.0m,"",true,0.40m,rWk),t0);
+        Check(!mon3p.ShouldProbeWeeklyReset(t0.AddMinutes(30),false) && mon3p.ShouldProbeWeeklyReset(t0.AddMinutes(30),true),
+            "weekly patrol ignores 3p-only depletion when showAllModels is off");
+
+        // 5. Card layout fits 1:1 (<=83px), chime WAV is valid, and AlertSettings persists WeeklyResetAlert (default true).
+        var card=BalanceCard.BuildWeeklyReset(earlyFull);
+        card.Measure(new Size(BalanceCard.ContentWidth,double.PositiveInfinity));
+        Check(card.DesiredSize.Height<=83.01,"weekly reset card fits inside speech bubble at 1:1 scale");
+        byte[] wav=DesktopAlert.BuildChimeWav(ChimeKind.WeeklyReset);
+        Check(wav.Length>44 && wav[0]=='R' && wav[8]=='W',"ChimeKind.WeeklyReset builds valid WAV audio");
+
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-weekly-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var toasts=new List<Tuple<string,string,bool,string>>();
+        DesktopAlert.TestToastSink=(title,body,silent,tag)=>toasts.Add(Tuple.Create(title,body,silent,tag));
+        try{
+            string alertsFile=System.IO.Path.Combine(dir,"alerts.txt");
+            File.WriteAllText(alertsFile,"refillToast=1\r\napprovalAlert=1\r\n");
+            Check(AlertSettings.Load(alertsFile).WeeklyResetAlert,"WeeklyResetAlert defaults true on legacy alerts.txt");
+            var cfg=new AlertSettings{RefillToast=false,WeeklyResetAlert=true};
+            cfg.Save(alertsFile);
+            var loaded=AlertSettings.Load(alertsFile);
+            Check(!loaded.RefillToast && loaded.WeeklyResetAlert,"WeeklyResetAlert persists independently from RefillToast");
+
+            // 6. Widget integration: RefillToast=false + WeeklyResetAlert=true ignores 5h refill, fires weeklyreset toast,
+            //    and queues deferred bubble when Antigravity is not foreground!
+            using(var widget=new Widget(null,w=>new Quota.Balance{Error="test"},System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                type.GetField("leader",Private).SetValue(widget,true);
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("alerts",Private).SetValue(widget,new AlertSettings{RefillToast=false,WeeklyResetAlert=true});
+
+                var now=DateTimeOffset.UtcNow;
+                widget.HandleQuotaGroups(MakeQuotaPair(0.50m,now.AddHours(2).ToString("o"),0.30m,now.AddDays(4).ToString("o")));
+                // 5h refills to 100% -> RefillToast is false so must stay silent.
+                widget.HandleQuotaGroups(MakeQuotaPair(1.0m,now.AddHours(7).ToString("o"),0.30m,now.AddDays(4).ToString("o")));
+                Check(toasts.Count==0,"5h refill stays quiet when RefillToast=false");
+                // Google pushes early weekly reset (30% -> 100%) while widget is not foreground -> fires weeklyreset toast + queues deferred bubble.
+                widget.HandleQuotaGroups(MakeQuotaPair(1.0m,now.AddHours(7).ToString("o"),1.0m,""));
+                Check(toasts.Count==1 && toasts[0].Item4=="weeklyreset" && toasts[0].Item1.Contains("收到每周额度重置"),
+                    "early weekly reset fires weeklyreset toast even when RefillToast=false");
+                Check(type.GetField("pendingWeeklyReset",Private).GetValue(widget)!=null,
+                    "background early weekly reset queues celebratory bubble for foreground return");
+
+                // Simulate foreground CheckActivity delivering the queued bubble once.
+                type.GetField("checkingApproval",Private).SetValue(widget,true);
+                type.GetField("nextCheck",Private).SetValue(widget,DateTime.MinValue);
+                type.GetMethod("CheckActivity",Private).Invoke(widget,null);
+                var content=(Viewbox)type.GetField("bubbleContent",Private).GetValue(widget);
+                Check(content.Child is BalanceCard && type.GetField("pendingWeeklyReset",Private).GetValue(widget)==null,
+                    "returning to foreground renders deferred weekly reset BalanceCard and clears queue");
+                type.GetField("leader",Private).SetValue(widget,false);
+            }
+        }finally{
+            DesktopAlert.TestToastSink=null;
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void TestLowWeeklyDerpExpression(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-lowweekly-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            using(var widget=new Widget(null,w=>new Quota.Balance{Error="test"},System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var button=(Button)type.GetField("button",Private).GetValue(widget);
+                var portrait=(Image)button.Content;
+
+                // 1. All 4 built-in catgirls have matching-bounds .low.png sprites and preserve press > < priority.
+                foreach(string model in new string[]{null,"Gemini 4 Hydrogen High","Gemini 4 Carbon High","Gemini 4 Argon High"}){
+                    widget.SetSelectedModel(model);
+                    media.SetLowWeekly(false);
+                    var idle=portrait.Source;
+                    media.SetLowWeekly(true);
+                    var derp=portrait.Source;
+                    Check(derp!=null && !ReferenceEquals(derp,idle) &&
+                          Math.Abs(derp.Width-idle.Width)<0.1 && Math.Abs(derp.Height-idle.Height)<0.1,
+                        "built-in mascot "+(model??"Gemini")+" renders matching-bounds low-weekly derp portrait");
+                    media.SetPressed(true);
+                    var pressed=portrait.Source;
+                    Check(!ReferenceEquals(pressed,derp) && !ReferenceEquals(pressed,idle),
+                        "pressing while derpified still shows > < pressed expression");
+                    media.SetPressed(false);
+                    Check(ReferenceEquals(portrait.Source,derp),
+                        "releasing press returns directly to low-weekly derp expression");
+                }
+
+                // 2. Threshold checks: strictly weekly < 15% (0.15m); 5h < 15% alone or weekly == 15% stays normal.
+                widget.SetSelectedModel("Gemini 4 Neon XHigh");
+                media.SetLowWeekly(false);
+                var normalSrc=portrait.Source;
+                widget.HandleQuotaGroups(MakeQuotaPair(0.05m,"",0.15m,""));
+                Check(!media.IsLowWeekly && ReferenceEquals(portrait.Source,normalSrc),
+                    "5h=5% and weekly=15% boundary must stay normal");
+                widget.HandleQuotaGroups(MakeQuotaPair(0.80m,"",0.149m,""));
+                Check(media.IsLowWeekly && !ReferenceEquals(portrait.Source,normalSrc),
+                    "weekly=14.9% (<15%) triggers derpified expression");
+
+                // 3. Multi-model group switching follows active model's weekly quota.
+                widget.HandleQuotaGroups(MakeQuotaPair(0.80m,"",0.85m,"",true,0.10m,""));
+                Check(!media.IsLowWeekly,"Gemini weekly=85% restores normal while on Gemini model");
+                widget.SetSelectedModel("Claude Opus 5.5");
+                Check(media.IsLowWeekly,"switching to Claude (weekly=10%) triggers derpified expression");
+                widget.SetSelectedModel("Gemini 4 Carbon High");
+                Check(!media.IsLowWeekly,"switching back to Gemini (weekly=85%) restores normal expression");
+            }
+        }finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
+    }
+
+    static TurnUsage.Sample MakeTurnSample(int pid,decimal fiveHour,string reset5h,decimal weekly,string resetWeekly){
+        return new TurnUsage.Sample{
+            HostPid=pid,
+            Buckets=new List<TurnUsage.Bucket>{
+                new TurnUsage.Bucket{Id="gemini-5h",Window="5h",Label="Five Hour Limit Remaining 5h",Reset=reset5h,GroupName="Gemini Models",Percent=true,Value=fiveHour},
+                new TurnUsage.Bucket{Id="gemini-weekly",Window="weekly",Label="Weekly Limit Remaining",Reset=resetWeekly,GroupName="Gemini Models",Percent=true,Value=weekly}
+            }
+        };
+    }
+
+    static string HookJson(Guid id,string userProfile,string extra){
+        string artifacts=System.IO.Path.Combine(userProfile,@".gemini\antigravity\brain",id.ToString("D"));
+        string esc=artifacts.Replace("\\","\\\\");
+        return "{\"conversationId\":\""+id.ToString("D")+"\",\"artifactDirectoryPath\":\""+esc+"\""+(string.IsNullOrEmpty(extra)?"":","+extra)+"}";
+    }
+
+    static void TestSubagentDoesNotPoisonParallel(){
+        Guid rootId=Guid.NewGuid();
+        Guid root2Id=Guid.NewGuid();
+        Guid subRpcId=Guid.NewGuid();
+        Guid subMetaId=Guid.NewGuid();
+        Guid subTranscriptId=Guid.NewGuid();
+        Guid subGrandchildId=Guid.NewGuid();
+
+        // 1. ParseConversationInfo distinguishes root, direct child, nested conversation envelope, and grandchild subagents.
+        var rootInfo=Quota.ParseConversationInfo(
+            "{\"id\":\""+rootId.ToString("D")+"\",\"metadata\":{\"rootConversationId\":\""+rootId.ToString("D")+"\"},\"state\":{\"runState\":\"RUN_STATE_RUNNING\"}}",
+            rootId);
+        Check(!rootInfo.IsSubagent && rootInfo.RunState==Quota.ConversationRunState.Running && rootInfo.RootConversationId==rootId,
+            "root conversation metadata parses as non-subagent Running");
+
+        var childInfo=Quota.ParseConversationInfo(
+            "{\"id\":\""+subRpcId.ToString("D")+"\",\"metadata\":{\"parentConversationId\":\""+rootId.ToString("D")+"\",\"rootConversationId\":\""+rootId.ToString("D")+"\"},\"state\":{\"runState\":\"RUN_STATE_IDLE\"}}",
+            subRpcId);
+        Check(childInfo.IsSubagent && childInfo.RunState==Quota.ConversationRunState.Idle && childInfo.RootConversationId==rootId,
+            "subagent metadata parses IsSubagent=true with parent rootConversationId");
+
+        var nestedInfo=Quota.ParseConversationInfo(
+            "{\"conversation\":{\"metadata\":{\"parentConversationId\":\""+subRpcId.ToString("D")+"\",\"rootConversationId\":\""+rootId.ToString("D")+"\"},\"state\":{\"runState\":\"RUN_STATE_RUNNING\"}}}",
+            subGrandchildId);
+        Check(nestedInfo.IsSubagent && nestedInfo.RunState==Quota.ConversationRunState.Running && nestedInfo.RootConversationId==rootId,
+            "nested grandchild metadata resolves top-level rootConversationId");
+
+        // 2. End-to-end hook flow: root turn + 3 subagents (RPC, hook metadata, transcript fallback) must NOT mark Shared/parallel.
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-subagent-"+Guid.NewGuid().ToString("N"));
+        string turnsDir=System.IO.Path.Combine(dir,"turns");
+        string profileDir=System.IO.Path.Combine(dir,"profile");
+        string historyPath=System.IO.Path.Combine(dir,"history.jsonl");
+        Directory.CreateDirectory(turnsDir);
+        Directory.CreateDirectory(profileDir);
+        try{
+            string reset5h="2026-12-10T05:00:00Z",resetW="2026-12-15T00:00:00Z";
+            var samples=new Queue<TurnUsage.Sample>(new[]{
+                MakeTurnSample(4242,90m,reset5h,80m,resetW),
+                MakeTurnSample(4242,84m,reset5h,78.5m,resetW)
+            });
+            Func<TurnUsage.Sample> nextSample=()=>samples.Count>0?samples.Dequeue():MakeTurnSample(4242,84m,reset5h,78.5m,resetW);
+            Func<Func<bool>,bool> noLock=a=>a();
+            Func<Guid,Quota.ConversationInfo> probe=cid=>{
+                if(cid==rootId)return new Quota.ConversationInfo{RunState=Quota.ConversationRunState.Running,IsSubagent=false,RootConversationId=rootId};
+                if(cid==subRpcId)return new Quota.ConversationInfo{RunState=Quota.ConversationRunState.Running,IsSubagent=true,RootConversationId=rootId};
+                return new Quota.ConversationInfo(); // Unknown (tests transcript fallback for subTranscriptId)
+            };
+
+            // Seed real step-0 transcript for subTranscriptId (subagent) and rootId (normal user prompt).
+            string subLogDir=System.IO.Path.Combine(profileDir,@".gemini\antigravity\brain",subTranscriptId.ToString("D"),@".system_generated\logs");
+            Directory.CreateDirectory(subLogDir);
+            File.WriteAllText(System.IO.Path.Combine(subLogDir,"transcript.jsonl"),
+                "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] timestamp=2026-12-09T08:00:00Z sender="+rootId.ToString("D")+" priority=HIGH content=draw\"}\n");
+            string rootLogDir=System.IO.Path.Combine(profileDir,@".gemini\antigravity\brain",rootId.ToString("D"),@".system_generated\logs");
+            Directory.CreateDirectory(rootLogDir);
+            File.WriteAllText(System.IO.Path.Combine(rootLogDir,"transcript.jsonl"),
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n");
+
+            int settled=0;
+            // Root starts -> captures Before=90%
+            TurnUsage.ProcessHook(HookJson(rootId,profileDir,"\"invocationNum\":0,\"initialNumSteps\":10"),false,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            // Root pauses waiting for subagents (fullyIdle=false)
+            TurnUsage.ProcessHook(HookJson(rootId,profileDir,"\"fullyIdle\":false"),true,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            string rootTurnPath=System.IO.Path.Combine(turnsDir,rootId.ToString("N")+".turn");
+            DateTime aged=DateTime.UtcNow.AddSeconds(-30);
+            File.SetLastWriteTimeUtc(rootTurnPath,aged);
+
+            // Subagent 1 (detected via GetConversation RPC): PreInvocation + Stop
+            TurnUsage.ProcessHook(HookJson(subRpcId,profileDir,"\"invocationNum\":0,\"initialNumSteps\":0"),false,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            TurnUsage.ProcessHook(HookJson(subRpcId,profileDir,"\"fullyIdle\":true"),true,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            Check(!File.Exists(System.IO.Path.Combine(turnsDir,subRpcId.ToString("N")+".turn")),
+                "RPC-identified subagent never creates a peer .turn file");
+            Check(File.GetLastWriteTimeUtc(rootTurnPath)>aged,
+                "subagent hook heartbeats parent root .turn mtime");
+
+            // Subagent 2 (detected via hook payload parentConversationId without RPC)
+            TurnUsage.ProcessHook(HookJson(subMetaId,profileDir,"\"parentConversationId\":\""+rootId.ToString("D")+"\",\"invocationNum\":0"),false,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,null);
+            TurnUsage.ProcessHook(HookJson(subMetaId,profileDir,"\"parentConversationId\":\""+rootId.ToString("D")+"\",\"fullyIdle\":true"),true,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,null);
+            Check(!File.Exists(System.IO.Path.Combine(turnsDir,subMetaId.ToString("N")+".turn")),
+                "payload-identified subagent never creates a peer .turn file");
+
+            // Subagent 3 (detected via transcript step-0 fallback when RPC returns Unknown)
+            TurnUsage.ProcessHook(HookJson(subTranscriptId,profileDir,"\"invocationNum\":0"),false,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            TurnUsage.ProcessHook(HookJson(subTranscriptId,profileDir,"\"fullyIdle\":true"),true,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            Check(!File.Exists(System.IO.Path.Combine(turnsDir,subTranscriptId.ToString("N")+".turn")),
+                "transcript-fallback subagent never creates a peer .turn file");
+            Check(settled==0 && Directory.GetFiles(turnsDir,"*.notice").Length==0,
+                "no interim or parallel notices emitted while subagents run and finish");
+
+            // Root resumes from Waiting and finishes -> measures combined 6% / 1.5% spend cleanly!
+            TurnUsage.ProcessHook(HookJson(rootId,profileDir,"\"invocationNum\":0,\"initialNumSteps\":15"),false,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            TurnUsage.ProcessHook(HookJson(rootId,profileDir,"\"fullyIdle\":true,\"model\":\"gemini-4-neon-xhigh\""),true,turnsDir,profileDir,nextSample,noLock,()=>settled++,4242,historyPath,null,probe);
+            Check(settled==1,"root completion settles exactly once");
+            string[] notices=Directory.GetFiles(turnsDir,"*.notice");
+            Check(notices.Length==1,"exactly one usage notice written");
+            string noticeText=File.ReadAllText(notices[0]);
+            Check(noticeText.Contains("本轮消耗") && noticeText.Contains("6%") && !noticeText.Contains("并行"),
+                "root notice shows combined 6% spend without false parallel warning: "+noticeText);
+            var history=UsageHistory.Load(historyPath);
+            Check(history.Count==1 && history[0].Status=="ok" && history[0].Deltas.Any(d=>d.Id=="gemini-5h" && d.Used==6m),
+                "history.jsonl records single clean ok turn with 6% delta");
+
+            // 3. Stray pre-existing subagent .turn on disk self-heals in CountActiveTurnsCore, RecordCore peer-scan, and subagent Stop.
+            string straySubPath=System.IO.Path.Combine(turnsDir,subRpcId.ToString("N")+".turn");
+            File.WriteAllText(straySubPath,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":0,\"ServerPid\":4242}");
+            File.WriteAllText(rootTurnPath,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":20,\"ServerPid\":4242}");
+            int active=TurnUsage.CountActiveTurnsCore(turnsDir,DateTime.UtcNow,4242,probe,null);
+            Check(active==1,"CountActiveTurnsCore ignores and auto-closes stray subagent .turn (count=1)");
+            Check(File.ReadAllText(straySubPath).Contains("\"Closed\":true"),"stray subagent .turn auto-closed by CountActiveTurnsCore");
+
+            // Re-seed stray subagent .turn and start a fresh root2 -> peer-scan auto-closes subagent without marking root2 Shared.
+            File.Delete(rootTurnPath);
+            File.WriteAllText(straySubPath,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":0,\"ServerPid\":4242}");
+            var r2Samples=new Queue<TurnUsage.Sample>(new[]{MakeTurnSample(4242,50m,reset5h,60m,resetW),MakeTurnSample(4242,48m,reset5h,59m,resetW)});
+            Func<Guid,Quota.ConversationInfo> probe2=cid=>{
+                if(cid==subRpcId)return new Quota.ConversationInfo{RunState=Quota.ConversationRunState.Running,IsSubagent=true,RootConversationId=rootId};
+                return new Quota.ConversationInfo{RunState=Quota.ConversationRunState.Running,IsSubagent=false,RootConversationId=cid};
+            };
+            TurnUsage.ProcessHook(HookJson(root2Id,profileDir,"\"invocationNum\":0,\"initialNumSteps\":0"),false,turnsDir,profileDir,()=>r2Samples.Dequeue(),noLock,null,4242,null,null,probe2);
+            Check(File.ReadAllText(straySubPath).Contains("\"Closed\":true"),"RecordCore peer-scan auto-closes stray subagent .turn");
+            Check(!File.ReadAllText(System.IO.Path.Combine(turnsDir,root2Id.ToString("N")+".turn")).Contains("\"Shared\":true"),
+                "stray subagent .turn does not poison new root conversation as Shared");
+
+            // Stray subagent .turn also closed when subagent Stop arrives.
+            File.WriteAllText(straySubPath,"{\"Before\":null,\"Shared\":false,\"Waiting\":false,\"Closed\":false,\"StartStep\":0,\"ServerPid\":4242}");
+            TurnUsage.ProcessHook(HookJson(subRpcId,profileDir,"\"fullyIdle\":true"),true,turnsDir,profileDir,()=>MakeTurnSample(4242,48m,reset5h,59m,resetW),noLock,null,4242,null,null,probe2);
+            Check(File.ReadAllText(straySubPath).Contains("\"Closed\":true"),"subagent Stop closes pre-existing stray .turn");
+
+            // 4. Two genuinely independent root conversations STILL mark each other Shared/parallel.
+            TurnUsage.ProcessHook(HookJson(rootId,profileDir,"\"invocationNum\":0,\"initialNumSteps\":25"),false,turnsDir,profileDir,()=>MakeTurnSample(4242,48m,reset5h,59m,resetW),noLock,null,4242,null,null,probe2);
+            Check(File.ReadAllText(rootTurnPath).Contains("\"Shared\":true") &&
+                  File.ReadAllText(System.IO.Path.Combine(turnsDir,root2Id.ToString("N")+".turn")).Contains("\"Shared\":true"),
+                "two genuinely concurrent root conversations still mark both Shared");
+        }finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
+    }
+
+    static void TestSecondAuditHardening(){
+        // 1. All-zero or self parentConversationId must NOT falsely mark root conversations as subagents.
+        Guid cid=Guid.NewGuid();
+        var zeroParent=Quota.ParseConversationInfo(
+            "{\"id\":\""+cid.ToString("D")+"\",\"metadata\":{\"parentConversationId\":\"00000000-0000-0000-0000-000000000000\",\"rootConversationId\":\""+cid.ToString("D")+"\"},\"state\":{\"runState\":\"RUN_STATE_RUNNING\"}}",
+            cid);
+        Check(!zeroParent.IsSubagent && zeroParent.RootConversationId==cid,
+            "all-zero parentConversationId must not classify root conversation as subagent");
+        var selfParent=Quota.ParseConversationInfo(
+            "{\"id\":\""+cid.ToString("D")+"\",\"metadata\":{\"parentConversationId\":\""+cid.ToString("D")+"\",\"rootConversationId\":\""+cid.ToString("D")+"\"},\"state\":{\"runState\":\"RUN_STATE_RUNNING\"}}",
+            cid);
+        Check(!selfParent.IsSubagent,"self-referential parentConversationId must not classify as subagent");
+
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-audit2-"+Guid.NewGuid().ToString("N"));
+        string turnsDir=System.IO.Path.Combine(dir,"turns");
+        string profileDir=System.IO.Path.Combine(dir,"profile");
+        Directory.CreateDirectory(turnsDir);
+        Directory.CreateDirectory(profileDir);
+        var toasts=new List<Tuple<string,string,bool,string>>();
+        DesktopAlert.TestToastSink=(t,b,s,tag)=>toasts.Add(Tuple.Create(t,b,s,tag));
+        try{
+            // Verify TurnUsage.IsMetaSubagent also ignores all-zero parentConversationId.
+            string r5="2026-12-10T05:00:00Z",rw="2026-12-15T00:00:00Z";
+            TurnUsage.ProcessHook(HookJson(cid,profileDir,"\"parentConversationId\":\"00000000-0000-0000-0000-000000000000\",\"invocationNum\":0"),
+                false,turnsDir,profileDir,()=>MakeTurnSample(100,90m,r5,80m,rw),a=>a(),null,100);
+            Check(File.Exists(System.IO.Path.Combine(turnsDir,cid.ToString("N")+".turn")),
+                "all-zero parentConversationId in hook payload still tracks root conversation");
+
+            using(var widget=new Widget(null,w=>null,System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var alerts=(AlertSettings)type.GetField("alerts",Private).GetValue(widget);
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var now=DateTimeOffset.UtcNow;
+
+                // 2. Scope isolation: out-of-scope MCP/stale quota results must not overwrite latestQuotaGroups or trigger alerts.
+                alerts.ShowAllModels=false;
+                widget.SetSelectedModel("Claude Opus 5.5");
+                widget.HandleQuotaGroups(MakeQuotaPair(0.80m,now.AddHours(2).ToString("o"),0.85m,now.AddDays(4).ToString("o")),false);
+                Check(!media.IsLowWeekly,"Gemini-only baseline stays normal");
+                widget.HandleQuotaGroups(MakeQuotaPair(0.80m,now.AddHours(2).ToString("o"),0.85m,now.AddDays(4).ToString("o"),true,0.05m,now.AddDays(4).ToString("o")),true);
+                Check(!media.IsLowWeekly,"out-of-scope sourceIncludeAll=true must be ignored when ShowAllModels=false");
+
+                // 3. Sequential background weekly resets merge into pendingWeeklyReset instead of overwriting.
+                alerts.ShowAllModels=true;
+                alerts.WeeklyResetAlert=true;
+                alerts.RefillToast=false;
+                widget.HandleQuotaGroups(MakeQuotaPair(0.50m,now.AddHours(2).ToString("o"),0.25m,now.AddDays(4).ToString("o"),true,0.30m,now.AddDays(4).ToString("o")),true);
+                widget.HandleQuotaGroups(MakeQuotaPair(0.50m,now.AddHours(2).ToString("o"),1.0m,"",true,0.30m,now.AddDays(4).ToString("o")),true);
+                widget.HandleQuotaGroups(MakeQuotaPair(0.50m,now.AddHours(2).ToString("o"),1.0m,"",true,1.0m,""),true);
+                var pending=(List<RefillEvent>)type.GetField("pendingWeeklyReset",Private).GetValue(widget);
+                Check(pending!=null && pending.Count==2,"sequential background weekly resets merge both Gemini and Claude into pendingWeeklyReset");
+
+                // 4. Dynamic workingBadge re-clamping + instant ApprovalChanged badge/mini-peek sync.
+                var dock=(EdgeDock)type.GetField("dock",Private).GetValue(widget);
+                dock.Restore("Left",1.0);
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("placedBoundsWidth",Private).SetValue(widget,140.0);
+                type.GetField("placedMascotLocalX",Private).SetValue(widget,5.0);
+                type.GetField("placedMascotLocalY",Private).SetValue(widget,10.0);
+                type.GetField("placedMascotWidth",Private).SetValue(widget,130.0);
+                var workingBadge=(Border)type.GetField("workingBadge",Private).GetValue(widget);
+                var approvalPill=(Border)type.GetField("approvalBadgePill",Private).GetValue(widget);
+                widget.SetActiveTurnCount(1);
+                double singleLeft=Canvas.GetLeft(workingBadge);
+                widget.SetActiveTurnCount(2);
+                double multiLeft=Canvas.GetLeft(workingBadge);
+                Check(singleLeft>80 && multiLeft<=38.5,
+                    "expanding workingBadge from 1 to 2 tasks immediately re-clamps X inside layered bounds");
+                type.GetMethod("ApprovalChanged",Private).Invoke(widget,new object[]{true});
+                Check(approvalPill.Visibility==Visibility.Visible,
+                    "ApprovalChanged(true) immediately reveals approvalBadgePill");
+                type.GetMethod("ApprovalChanged",Private).Invoke(widget,new object[]{false});
+                Check(approvalPill.Visibility==Visibility.Collapsed,
+                    "ApprovalChanged(false) immediately hides approvalBadgePill");
+            }
+        }finally{
+            DesktopAlert.TestToastSink=null;
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
     internal static void Run(){
         TestCustomSkinsAutoCropAndLifecycle();
         TestMultiSessionAndBoard();
         TestMiniPeekAndSettingsWindow();
-        Console.WriteLine("PASS v0.7.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency & SettingsWindow");
+        TestCancelTurnAndSelfHealing();
+        TestAuditHardening();
+        TestWeeklyQuotaResetAlert();
+        TestLowWeeklyDerpExpression();
+        TestSubagentDoesNotPoisonParallel();
+        TestSecondAuditHardening();
+        Console.WriteLine("PASS v0.8.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency, cancel self-healing, weekly reset alert, low-weekly derp, subagent isolation, audit hardening & SettingsWindow");
     }
 }
