@@ -29,9 +29,9 @@ internal sealed class MascotMedia {
     readonly string defaultImageName;
     ImageSource defaultLowImage;
     bool defaultLowLoaded;
-    ImageSource idleImage,pressedImage,lowImage;
+    ImageSource idleImage,pressedImage,lowImage,quoteExpressionImage;
     bool lowLoaded;
-    string currentSkinImageName;
+    string currentSkinImageName,quoteExpressionSuffix;
     bool isPressed,isLowWeekly;
     internal bool IsLowWeekly {get{return isLowWeekly;}}
     internal bool IsClaudeSkin {get{return selectedCustomKey==null && string.Equals(currentSkinImageName,"claude.png",StringComparison.OrdinalIgnoreCase);}}
@@ -180,12 +180,21 @@ internal sealed class MascotMedia {
     void UpdatePortraitSource(){
         if(isPressed){
             portrait.Source=pressedImage??idleImage;
+        }else if(quoteExpressionImage!=null){
+            portrait.Source=quoteExpressionImage;
         }else if(isLowWeekly){
             EnsureLowImageLoaded();
             portrait.Source=lowImage??idleImage;
         }else{
             portrait.Source=idleImage;
         }
+    }
+    internal void SetQuoteExpression(string suffix){
+        if(string.Equals(quoteExpressionSuffix,suffix,StringComparison.OrdinalIgnoreCase))return;
+        quoteExpressionSuffix=suffix;
+        quoteExpressionImage=string.IsNullOrWhiteSpace(suffix) || selectedCustomKey!=null
+            ?null:ReadVariantImage(currentSkinImageName,suffix,idleImage);
+        UpdatePortraitSource();
     }
     internal void SetPressed(bool pressed){
         isPressed=pressed;
@@ -254,6 +263,7 @@ internal sealed class MascotMedia {
                     idleImage=cIdle;
                     pressedImage=cPressed??cIdle;
                     lowImage=null;lowLoaded=true;
+                    quoteExpressionSuffix=null;quoteExpressionImage=null;
                     currentSkinImageName=null;
                     selectedCustomKey=customSkin.Key;
                     selectedPortrait=null;
@@ -272,6 +282,7 @@ internal sealed class MascotMedia {
                 currentSkinImageName=image==null?defaultImageName:skin.Image;
                 pressedImage=image==null?defaultPressedImage:ReadVariantImage(skin.Image,".pressed.png",image);
                 lowImage=null;lowLoaded=false;
+                quoteExpressionSuffix=null;quoteExpressionImage=null;
                 selectedPortrait=skin;
                 selectedCustomKey=null;
                 portrait.Stretch=image==null?defaultStretch:Stretch.Uniform;

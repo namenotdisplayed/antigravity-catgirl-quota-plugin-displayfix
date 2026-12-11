@@ -697,6 +697,7 @@ internal sealed class Widget : Decorator, IDisposable {
         bubbleIdle.Stop();
         quoteDeadline=TimeSpan.Zero;
         ResetQuoteStyle();
+        media.SetQuoteExpression(null);
         bubbleScale.BeginAnimation(ScaleTransform.ScaleXProperty,null);
         bubbleScale.BeginAnimation(ScaleTransform.ScaleYProperty,null);
         bubble.BeginAnimation(OpacityProperty,null);
@@ -882,6 +883,7 @@ internal sealed class Widget : Decorator, IDisposable {
         quoteBubble=true;
         quoteRawText=line;
         ApplyQuoteLayout(line);
+        media.SetQuoteExpression(media.IsClaudeSkin && string.Equals(line,QuoteBook.ClaudeCoverQuote,StringComparison.Ordinal)?".cover.png":null);
     }
     void LoadAlerts(){
         alerts=AlertSettings.Load(alertsPath);
@@ -1370,6 +1372,7 @@ internal sealed class Widget : Decorator, IDisposable {
     void Query() {
         quoteDeadline=TimeSpan.Zero;
         ResetQuoteStyle();
+        media.SetQuoteExpression(null);
         approvalBubble=false;usageBubble=false;
         bool opening=!expanded;
         expanded=true;balanceBubble=true;retry=false;

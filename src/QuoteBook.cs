@@ -13,8 +13,9 @@ internal sealed class QuoteBook {
         "五小时一到，又是一条好猫", "额度还够，尽管使唤我！",
         "思考中……请勿拍打猫头", "在干活了在干活了！"
     };
+    internal const string ClaudeCoverQuote="侬身榔相耶股中国宁密道";
     static readonly string[] claudeBuiltIn={
-        "好模型...", "臭外地的", "你是中国人，对吧？"
+        "好模型...", "臭外地的", "你是中国人，对吧？", ClaudeCoverQuote
     };
     internal static string[] DefaultLines { get { return (string[])builtIn.Clone(); } }
     internal static string[] ClaudeDefaultLines { get { return (string[])claudeBuiltIn.Clone(); } }

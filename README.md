@@ -6,7 +6,7 @@
 > 1. **修复立绘被遮挡**：部分 Windows 10/11 及显卡环境下「右键菜单可弹出但猫猫立绘不可见」。原版使用 `WS_CHILD` 透明子窗口挂载到 `Antigravity`（`Chrome_WidgetWin_1`），会被 Chromium DirectComposition（`Intermediate D3D Window`）遮挡；本分支改为由宿主 `Owner` 拥有的顶层透明浮窗（`WS_POPUP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`），并通过 `ClientToScreen` 与 `GW_OWNER` 同步跟随宿主位置与状态。
 > 2. **修复发送消息后立绘回退默认角色**：在 Antigravity 对话进行中，模型按钮的 UIA 名称会附带 `. Applies to /btw and messages sent after this turn` 提示后缀，导致模型名匹配失败并短暂回退为默认 Gemini 形象；现已在 [src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs) 中剥离该后缀。
 > 3. **修复 Orchestrator 模式下无法跟随切换立绘**：Orchestrator 模式下模型按钮 UIA 名称会带有 `Orchestrator ` 前缀（如 `Orchestrator Gemini 4 Carbon Low`），现已在 [src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs) 中剥离该前缀。
-> 4. **新增 Claude 角色与专属语录**：所有含 Claude 的模型自动切换 Claude 立绘（含按压与低额度表情）；Claude 形象下随机语录使用独立列表（默认「好模型...」「臭外地的」「你是中国人，对吧？」），可在 设置中心 → 音效与语录 → Claude 专属语录 中增删与恢复默认，保存在 `%LOCALAPPDATA%\QuotaBuddy\claude-quotes.txt`。
+> 4. **新增 Claude 角色与专属语录**：所有含 Claude 的模型自动切换 Claude 立绘（含按压、低额度及特殊台词捂嘴表情）；Claude 形象下随机语录使用独立列表（默认「好模型...」「臭外地的」「你是中国人，对吧？」「侬身榔相耶股中国宁密道」），触发「侬身榔相耶股中国宁密道」时立绘同步切换为捂嘴瞪眼表情，可在 设置中心 → 音效与语录 → Claude 专属语录 中增删与恢复默认，保存在 `%LOCALAPPDATA%\QuotaBuddy\claude-quotes.txt`。
 
 一只住在 Google Antigravity 桌面窗口边缘的猫猫。点它就能在气泡中查看套餐的五小时和每周剩余额度（多模型分组支持胶囊页签点按 / 滚轮切换）、单轮对话消耗与重置倒计时，右键可打开「用量账本与趋势」查看近 7 天消耗柱状图与模型耗额排行；周额度低于 15% 时 4 只内置猫猫会自动切换**「傻化」失神流口水表情**；支持**官方 / 提前每周额度重置提醒**、**黑体粗体自适应椭圆语录排版**、**边缘迷你探头模式**、**零门槛自定义 PNG 皮肤包（自动 Alpha 裁切）**、**多会话并发感知与待审批窗口一键切窗**以及**统一深浅设置中心**；拖动换边支持二维纸片翻转动画，AI 干活时轻轻呼吸陪伴，需要审批、额度满血或收到每周重置时在 Windows 右下角弹出原生通知，还支持 Agent 通过 MCP 主动让猫猫报喜或读取余额。
 
