@@ -59,8 +59,8 @@ internal sealed class Widget : Decorator, IDisposable {
     readonly BitmapSource defaultSheet;
     AlertSettings alerts=new AlertSettings();
     readonly RefillMonitor refillMonitor;
-    readonly QuoteBook quotes;
-    QuoteEditor quoteEditor;
+    readonly QuoteBook quotes,claudeQuotes;
+    QuoteEditor quoteEditor,claudeQuoteEditor;
     readonly CustomSounds customSounds;
     SoundEditor soundEditor;
     UsageWindow usageWindow;
@@ -223,6 +223,7 @@ internal sealed class Widget : Decorator, IDisposable {
         skinsDir=dataDir==null?null:Path.Combine(dataDir,"skins");
         refillMonitor=new RefillMonitor(refillPath);
         quotes=new QuoteBook(dataDir==null?null:Path.Combine(dataDir,"quotes.txt"));
+        claudeQuotes=new QuoteBook(dataDir==null?null:Path.Combine(dataDir,"claude-quotes.txt"),QuoteBook.ClaudeDefaultLines);
         balanceChanged=new EventWaitHandle(false,EventResetMode.AutoReset,signalName);
         useBuiltInQuotaReader=readQuota==null;
         this.readQuota=readQuota??Quota.Read;
@@ -718,7 +719,7 @@ internal sealed class Widget : Decorator, IDisposable {
         if(lifetime.Elapsed<quoteDeadline){
             quoteDeadline=TimeSpan.Zero;
             string line=null;
-            try{line=quotes.Pick();}catch(IOException){}catch(UnauthorizedAccessException){}
+            try{line=(media.IsClaudeSkin?claudeQuotes:quotes).Pick();}catch(IOException){}catch(UnauthorizedAccessException){}
             if(line!=null){
                 ShowQuote(line);
                 return;
@@ -737,6 +738,18 @@ internal sealed class Widget : Decorator, IDisposable {
         if(host!=IntPtr.Zero)new WindowInteropHelper(quoteEditor).Owner=host;
         quoteEditor.Closed+=(s,e)=>quoteEditor=null;
         quoteEditor.Show();
+    }
+    void OpenClaudeQuoteEditor(){
+        sizeMenu.IsOpen=false;
+        quoteDeadline=TimeSpan.Zero;
+        if(claudeQuoteEditor!=null){claudeQuoteEditor.RefreshTitleBarTheme(RefreshMenuTheme());claudeQuoteEditor.WindowState=WindowState.Normal;claudeQuoteEditor.Activate();return;}
+        bool dark=RefreshMenuTheme();
+        try{claudeQuoteEditor=new QuoteEditor(claudeQuotes,sizeMenu.Resources,dark,"管理 Claude 语录","Claude 形象下连续点击时随机弹出的语录");}
+        catch(IOException){ShowNotice("语录读取失败，请稍后重试。");return;}
+        catch(UnauthorizedAccessException){ShowNotice("没有权限读取语录文件。");return;}
+        if(host!=IntPtr.Zero)new WindowInteropHelper(claudeQuoteEditor).Owner=host;
+        claudeQuoteEditor.Closed+=(s,e)=>claudeQuoteEditor=null;
+        claudeQuoteEditor.Show();
     }
     void OpenSoundEditor(){
         sizeMenu.IsOpen=false;quoteDeadline=TimeSpan.Zero;
@@ -839,6 +852,7 @@ internal sealed class Widget : Decorator, IDisposable {
             },
             OpenUsage=OpenUsageWindow,
             OpenQuotes=OpenQuoteEditor,
+            OpenClaudeQuotes=OpenClaudeQuoteEditor,
             OpenSounds=OpenSoundEditor,
             TestToast=TestRefillToast,
             TestWeeklyReset=TestWeeklyResetToast,
@@ -1617,6 +1631,7 @@ internal sealed class Widget : Decorator, IDisposable {
             sizeMenu.Resources["UsageSubtleBar"]=ColorOf(dark?"#3F577C":"#B9D2FA");
             sizeMenu.Resources["UsageTrack"]=ColorOf(dark?"#303540":"#E9EEF6");
             if(quoteEditor!=null)quoteEditor.RefreshTitleBarTheme(dark);
+            if(claudeQuoteEditor!=null)claudeQuoteEditor.RefreshTitleBarTheme(dark);
             if(soundEditor!=null)soundEditor.RefreshTitleBarTheme(dark);
             if(usageWindow!=null)usageWindow.RefreshTitleBarTheme(dark);
             if(settingsWindow!=null)settingsWindow.RefreshTitleBarTheme(dark);
@@ -1636,6 +1651,7 @@ internal sealed class Widget : Decorator, IDisposable {
         surface.Disposed+=(s,e)=>{
             if(s!=surface)return;
             if(quoteEditor!=null)quoteEditor.Close();
+            if(claudeQuoteEditor!=null)claudeQuoteEditor.Close();
             if(soundEditor!=null)soundEditor.Close();
             if(usageWindow!=null)usageWindow.Close();
             if(settingsWindow!=null)settingsWindow.Close();
@@ -1797,7 +1813,7 @@ internal sealed class Widget : Decorator, IDisposable {
             return;
         }
         bool brokenSurface=surface==null || surface.IsDisposed || !IsWindow(surface.Handle) || GetWindow(surface.Handle,4)!=target;
-        bool refreshSurface=reattachNeeded && !pressed && !sizeMenu.IsOpen && quoteEditor==null && soundEditor==null && usageWindow==null && settingsWindow==null;
+        bool refreshSurface=reattachNeeded && !pressed && !sizeMenu.IsOpen && quoteEditor==null && claudeQuoteEditor==null && soundEditor==null && usageWindow==null && settingsWindow==null;
         if(refreshSurface)reattachNeeded=false;
         bool sameHost=target==host && pid==hostPid;
         bool changed=!sameHost || brokenSurface || refreshSurface;

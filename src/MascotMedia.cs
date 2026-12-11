@@ -34,6 +34,7 @@ internal sealed class MascotMedia {
     string currentSkinImageName;
     bool isPressed,isLowWeekly;
     internal bool IsLowWeekly {get{return isLowWeekly;}}
+    internal bool IsClaudeSkin {get{return selectedCustomKey==null && string.Equals(currentSkinImageName,"claude.png",StringComparison.OrdinalIgnoreCase);}}
     readonly Stretch defaultStretch;
     readonly string defaultSound,defaultPressSound;
     readonly Dictionary<string,ImageSource> images=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);

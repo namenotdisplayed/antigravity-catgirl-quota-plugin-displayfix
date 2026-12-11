@@ -13,14 +13,14 @@ internal sealed class QuoteEditor : EditorWindow {
     readonly Button add=new Button{Content="添加",IsEnabled=false};
     readonly Button remove=new Button{Content="删除所选",IsEnabled=false};
     readonly Button restore=new Button{Content="恢复默认"};
-    internal QuoteEditor(QuoteBook book,ResourceDictionary theme,bool dark):base(theme,dark){
+    internal QuoteEditor(QuoteBook book,ResourceDictionary theme,bool dark,string title=null,string hintText=null):base(theme,dark){
         this.book=book;
-        Title="管理自动语录";Width=420;Height=438;MinWidth=320;MinHeight=260;
+        Title=title??"管理自动语录";Width=420;Height=438;MinWidth=320;MinHeight=260;
         var panel=new DockPanel{Margin=new Thickness(16)};
         var top=new Grid{Margin=new Thickness(0,0,0,10)};
         top.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         top.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var hint=new TextBlock{Text="连续点击猫猫时随机弹出的语录",VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
+        var hint=new TextBlock{Text=hintText??"连续点击猫猫时随机弹出的语录",VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis};
         var edit=new DockPanel{Margin=new Thickness(0,12,0,0)};
         if(!SystemParameters.HighContrast){
             hint.SetResourceReference(TextBlock.ForegroundProperty,"MenuMuted");
@@ -57,7 +57,7 @@ internal sealed class QuoteEditor : EditorWindow {
         };
         restore.Click+=(s,e)=>{
             var answer=MessageBox.Show(this,"确定恢复为内置默认语录吗？这会覆盖你当前的自定义语录列表。",Title,MessageBoxButton.YesNo,MessageBoxImage.Question);
-            if(answer==MessageBoxResult.Yes)Save(QuoteBook.DefaultLines);
+            if(answer==MessageBoxResult.Yes)Save(book.Defaults);
         };
     }
     void AddLine(){

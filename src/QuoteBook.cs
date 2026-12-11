@@ -13,26 +13,36 @@ internal sealed class QuoteBook {
         "五小时一到，又是一条好猫", "额度还够，尽管使唤我！",
         "思考中……请勿拍打猫头", "在干活了在干活了！"
     };
+    static readonly string[] claudeBuiltIn={
+        "好模型...", "臭外地的", "你是中国人，对吧？"
+    };
     internal static string[] DefaultLines { get { return (string[])builtIn.Clone(); } }
+    internal static string[] ClaudeDefaultLines { get { return (string[])claudeBuiltIn.Clone(); } }
+    internal string[] Defaults { get { return (string[])defaults.Clone(); } }
     readonly string path;
+    readonly string[] defaults;
     readonly Random random=new Random();
     string[] lines;
     string lastQuote;
 
-    internal QuoteBook(string path){this.path=path;}
+    internal QuoteBook(string path):this(path,null){}
+    internal QuoteBook(string path,string[] defaultLines){
+        this.path=path;
+        this.defaults=defaultLines??builtIn;
+    }
     internal IReadOnlyList<string> Lines {
         get{
             if(lines==null){
                 try{
-                    lines=path==null?builtIn:File.ReadAllLines(path).Where(s=>!string.IsNullOrWhiteSpace(s)).ToArray();
+                    lines=path==null?defaults:File.ReadAllLines(path).Where(s=>!string.IsNullOrWhiteSpace(s)).ToArray();
                     // Only upgrade a saved legacy list. New edits may deliberately use the old phrase.
-                    if(path!=null && !File.Exists(path+".v2") && !lines.Contains(RevisedQuote)){
+                    if(path!=null && ReferenceEquals(defaults,builtIn) && !File.Exists(path+".v2") && !lines.Contains(RevisedQuote)){
                         int index=Array.IndexOf(lines,PreviousQuote);
                         if(index>=0)lines[index]=RevisedQuote;
                     }
                 }
-                catch(FileNotFoundException){lines=builtIn;}
-                catch(DirectoryNotFoundException){lines=builtIn;}
+                catch(FileNotFoundException){lines=defaults;}
+                catch(DirectoryNotFoundException){lines=defaults;}
             }
             return lines;
         }

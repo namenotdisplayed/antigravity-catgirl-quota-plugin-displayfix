@@ -23,6 +23,7 @@ internal sealed class SettingsHost {
     internal Action<AlertSettings> ApplyAlerts;
     internal Action OpenUsage;
     internal Action OpenQuotes;
+    internal Action OpenClaudeQuotes;
     internal Action OpenSounds;
     internal Action TestToast;
     internal Action TestWeeklyReset;
@@ -197,6 +198,8 @@ internal sealed class SettingsWindow : EditorWindow {
 
         var quoteBtn=MakeActionButton("打开自动语录管理…",false,()=>{if(host.OpenQuotes!=null)host.OpenQuotes();});
         paneAudio.Children.Add(MakeSettingRow("随机互动语录","连续点击猫猫时随机弹出的自定义台词",quoteBtn));
+        var claudeQuoteBtn=MakeActionButton("打开 Claude 语录管理…",false,()=>{if(host.OpenClaudeQuotes!=null)host.OpenClaudeQuotes();});
+        paneAudio.Children.Add(MakeSettingRow("Claude 专属语录","Claude 形象下连续点击时随机弹出的台词",claudeQuoteBtn));
         panes.Add(WrapScroll(paneAudio));
 
         foreach(var p in panes)contentHost.Children.Add(p);
