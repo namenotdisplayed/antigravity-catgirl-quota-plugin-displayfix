@@ -1,33 +1,26 @@
-# 反重力猫猫插件 v0.8.0
+# 反重力猫猫插件 v0.8.3
 
-Windows x64 版。新增**全 4 只内置猫猫低周额（`<15%`）「傻化」表情**、**谷歌官方 / 提前每周额度重置提醒**、**多模型额度胶囊页签切换**、**自动语录扩充与黑体自适应排版**，彻底修复**主动取消任务卡住工作态**与**单对话派生子 Agent 误报多对话并行**两个高频核心 BUG，并完成两轮全库自查审计与回归加固。
+Windows x64 版角色扩展与微动画体验优化更新。新增内置角色 **「Claude娘」**（切换任意 Claude 模型自动出场，全套 4 种状态表情），升级 4 只猫猫的**独立「耳不动」待机眨眼帧与克制眨眼频率**，修复窗口最小化恢复后重置睡觉计时的问题并将空闲打瞌睡门槛调至 **5 分钟**，同时彻底根治 503 慢响应体超时的 `DrainSocket` 竞态卡顿。
 
 ## 本版改动
 
-- **全 4 只内置猫猫低周额「傻化」表情（`<15%` 自动触发）**：
-  - 为 Gemini、Hydrogen、Carbon、Argon 4 只内置猫猫分别制作并像素对齐合成了专属 `.low.png` 表情（原版大圆眼粗睫毛框 + 纯白失神空白眼白 + 波浪张口 + 双道淡蓝口水，完整保留原立绘发型、服饰与色值）。
-  - 当前激活模型分组的每周额度低于 `15%` 时自动切换为傻化表情并轻弹跳；切回周额充足的模型或周额度恢复后自动还原，按压猫猫时仍优先保留 `> <` 挤眼表情；内置贴图懒加载缓存扩容至 12 张避免多模型切换反复解码。
-- **谷歌官方 / 提前每周额度重置提醒（`RefillMonitor` + `BalanceCard` + `DesktopAlert`）**：
-  - 针对谷歌偶尔提前为全员重置每周额度的场景，新增每 15 分钟一次的低频后台巡检，既支持 `100%` 回满也支持重置后已消耗少许额度（周余量较上次记录跃升 `≥5%`）的精准捕获，并计算展示提前节省的时间。
-  - 收到周重置时立即弹出 Windows 原生通知并配专属 4 音阶欢快提示音；前台同步弹出金色「收到每周额度重置！」报喜气泡，切后台期间则自动去重合并多组待报喜事件，切回 Antigravity 窗口时补播（30 分钟有效）。设置中心同步新增开关、测试按钮与周重置提示音试听。
-- **「显示全部模型额度」升级为胶囊页签切换（`BalanceCard`）**：
-  - 解决开启全部模型后多组额度同屏堆叠被 `Viewbox` 压糊看不清的问题：保留经典 `224×162` 气泡比例，多模型分组自动渲染顶部胶囊页签，支持鼠标点击与滚轮切换，自动聚焦当前模型所属分组，低额度分组亮小红点提示，且满额未使用周期明确提示「满额 · 使用后开始计时」。
-- **自动语录扩充与自适应大字号排版（`QuoteBook` + `QuoteEditor` + `BalanceCard`）**：
-  - 内置语录由 8 条扩充至 14 条，语录管理窗口新增「恢复默认」一键还原按钮。
-  - 语录气泡升级为粗体黑体（`Microsoft YaHei UI, SimHei`）+ 标点语义分行 + 基于椭圆弦宽的二分自适应字号计算，大幅提升气泡饱满度与可读性，关闭后严格还原余额卡默认样式。
-- **关键 BUG 修复与默认值调整**：
-  - **彻底修复单对话误报「多条对话并行」**：通过钩子载荷、本地 `GetConversation` RPC 与 `transcript.jsonl` 第 0 步 `SYSTEM_MESSAGE` 三层识别主对话派生出的子 Agent（生图、调研、浏览器等），隔离其钩子不污染父对话并持续为父对话心跳续命，实现主对话 + 子 Agent 总消耗合并单次精准结算。
-  - **修复主动结束 / 取消任务后猫猫卡在工作呼吸态**：识别 `USER_CANCELED` / `TERMINAL_CUSTOM_HOOK` 终止原因并结合本地 `GetConversation` 运行态实时自愈，取消瞬间立即关闭轮次并退出呼吸动画。
-  - **边缘迷你探头默认改为关闭**（`MiniPeek = false`），保持默认完整猫猫立绘，需要时可在右键菜单或设置中心随时开启。
-- **两轮全库代码审计与加固**：
-  - 修复首次消费未启动滚动周期桶时被误判「额度已刷新」、MCP `get_quota_summary(includeAllModels: ...)` 覆盖参数或切换开关竞态串扰 `latestQuotaGroups` / `RefillMonitor`、休眠唤醒重挂载后丢失非默认模型傻化状态、头顶状态角标动态变宽时未重算边界、审批态变化延迟同步、WinRT Toast 回调被 GC 回收、以及大图解码内存峰值与进程退出竞态等 15+ 处边界隐患。
-  - 严格模式 `/warn:4 /warnaserror` 编译 0 警告，全量自动化回归测试套件全部通过。
+- **新增内置角色「Claude娘」（`assets/claude*.png`、`mascots.json`、`MascotMedia.cs`、`Widget.cs`、`SettingsWindow.cs`）**：
+  - 严格贴合原版平涂 Q 版画风创作 Claude娘 全套 4 张像素对齐透明素材：待机（`claude.png`）、按压 `> <`（`claude.pressed.png`）、周额度 `<15%` 傻化流口水（`claude.low.png`）与眨眼/打瞌睡（`claude.doze.png`）。
+  - 「跟随模型」模式下，只要 Antigravity 切换到任意名称含 `Claude` 的模型（如 Claude Sonnet / Opus 等），即自动切换为 Claude娘；右键「角色形象」菜单与设置中心皮肤列表同步加入暖橘色圆环头像的 Claude娘 选项。
+- **眨眼与打瞌睡体验精细优化（`assets/*.blink.png`、`MascotMedia.cs`、`Widget.cs`）**：
+  - 为 Gemini / Hydrogen / Carbon / Argon 新增 4 张专用 `.blink.png` 眨眼帧：待机眨眼时仅眼部闭合、猫耳与头发 0 像素位移；空闲打瞌睡依然保留垂耳闭眼睡姿。
+  - 将待机随机眨眼间隔从 `4.2～8.8 秒` 放宽至更自然克制的 **`12～24 秒`**（首次 `8～16 秒`），并确保切模型/换装时即时清掉眨眼中途态。
+  - 移除窗口从最小化/隐藏恢复显示时清空 `lastActivityAt` 的逻辑，并将空闲打瞌睡门槛由 10 分钟调至 **`5 分钟`**（隐藏期间依然 0 功耗不跑动画，切回窗口即可撞见猫猫在睡，鼠标划过/点击/新任务即刻惊醒）。
+- **代码自查与可靠性加固（`Widget.cs`、`Quota.cs`、`MediaAudit.cs`、`V07Audit.cs`）**：
+  - `portrait` 显式底边对齐（`VerticalAlignment.Bottom`），消除 `Stretch.Uniform` 皮肤的 ~0.4px 底部微缝。
+  - `Quota.cs` 将 `ReadWriteTimeout` 设为 `timeout + 1000` 并在异常后显式 `req.Abort()`，根治 503 慢响应体超时时 `ConnectStream.Close()` 阻塞在 `DrainSocket` 的竞态。
+  - 补充 Claude娘 自动切换、4 套表情及独立 `.blink.png` 专项回归测试，`build.ps1` 零警告重编，`tests/run.ps1` 全量通过。
 
 ## 下载与安装
 
 下载本版的两个附件：
 
-- `antigravity-catgirl-quota-plugin-0.8.0-windows-x64.zip` 包含运行程序、钩子、素材和 README。
-- `antigravity-catgirl-quota-plugin-0.8.0-windows-x64.zip.sha256` 用于校验下载内容。
+- `antigravity-catgirl-quota-plugin-0.8.3-windows-x64.zip` 包含运行程序、钩子、素材和 README。
+- `antigravity-catgirl-quota-plugin-0.8.3-windows-x64.zip.sha256` 用于校验下载内容。
 
 将 ZIP 解压到新建的 `antigravity-catgirl-quota-plugin` 目录，然后运行 `agy plugin install .\antigravity-catgirl-quota-plugin`。若使用 GitHub 仓库地址，也可直接运行 `agy plugin install <本仓库的 HTTPS 地址>`。重启 Antigravity 桌面应用后生效。

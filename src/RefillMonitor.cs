@@ -19,9 +19,21 @@ internal sealed class RefillEvent {
 internal sealed class RefillMonitor {
     internal const decimal FullThreshold=0.9999m;
     internal const decimal EarlyJumpThreshold=0.05m;
+    internal const decimal PartialWeeklyJumpThreshold=0.15m;
+    internal const decimal PartialWeeklyFloor=0.70m;
+    internal const decimal NewCycleMinJump=0.02m;
     internal static readonly TimeSpan EarlyResetMargin=TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan SameResetTolerance=TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan NewCycleResetJump=TimeSpan.FromHours(12);
     internal static readonly TimeSpan WeeklyPatrolInterval=TimeSpan.FromMinutes(15);
     static readonly int[] ProbeBackoffSeconds=new[]{8,30,60,120,300,600};
+    static readonly int[] WeeklyFailureBackoffSeconds=new[]{30,60,120};
+
+    static bool SameResetWindow(string aIso,DateTimeOffset b){
+        DateTimeOffset a;
+        if(string.IsNullOrEmpty(aIso) || !Quota.TryReset(aIso,out a))return false;
+        return Math.Abs((a-b).TotalMinutes)<=SameResetTolerance.TotalMinutes;
+    }
 
     public sealed class TrackedBucket {
         public string Key,Id,Window,GroupName,Label,ResetUtc,LastNotifiedReset;
@@ -39,7 +51,9 @@ internal sealed class RefillMonitor {
     DateTimeOffset? cachedNextProbeGemini;
     DateTimeOffset? cachedNextProbeAll;
     bool hasDepletedWeeklyGemini,hasDepletedWeeklyAll;
-    DateTimeOffset lastWeeklyCheckUtc=DateTimeOffset.MinValue;
+    DateTimeOffset nextWeeklyCheckUtc=DateTimeOffset.MinValue;
+    DateTimeOffset lastObserveUtc=DateTimeOffset.MinValue;
+    int weeklyFailureCount;
 
     internal RefillMonitor(string statePath=null){
         this.statePath=statePath;
@@ -107,7 +121,10 @@ internal sealed class RefillMonitor {
         if(groups==null || groups.Count==0)return events;
         lock(sync){
             EnsureLoaded();
-            if(now>lastWeeklyCheckUtc)lastWeeklyCheckUtc=now;
+            if(now>lastObserveUtc)lastObserveUtc=now;
+            weeklyFailureCount=0;
+            var nextPatrol=now.Add(WeeklyPatrolInterval);
+            if(nextPatrol>nextWeeklyCheckUtc)nextWeeklyCheckUtc=nextPatrol;
             bool dirty=false;
             foreach(var group in groups){
                 if(group==null || group.Entries==null)continue;
@@ -139,11 +156,16 @@ internal sealed class RefillMonitor {
                     state.Label=label;
                     state.PeriodCode=(int)period;
                     if(fraction<FullThreshold){
-                        bool resetChanged=!string.Equals(state.ResetUtc,resetIso,StringComparison.Ordinal);
+                        bool resetTextChanged=!string.Equals(state.ResetUtc,resetIso,StringComparison.Ordinal);
+                        bool resetChanged=hasReset?!SameResetWindow(state.ResetUtc,parsedReset):!string.IsNullOrEmpty(state.ResetUtc);
                         bool newlyDepleted=!state.Depleted;
                         // Detect a weekly quota reset even when the user already spent a little after reset
-                        // (e.g., weekly quota jumped from 25% -> 96% before we observed 100%).
-                        if(period==Quota.Period.Weekly && state.Depleted && fraction-prevFraction>=EarlyJumpThreshold){
+                        // (e.g., weekly quota jumped from 25% -> 96%, or 88% -> 98% with resetTime advancing >=12h).
+                        // Mid-cycle rolling-window drip recovery (same reset window, <15% jump or <70% floor) stays silent.
+                        bool newCycleResetJump=hasReset && hasPrevReset && (parsedReset-prevReset)>=NewCycleResetJump;
+                        bool partialWeeklyReset=period==Quota.Period.Weekly && state.Depleted && fraction>=PartialWeeklyFloor &&
+                            (fraction-prevFraction>=PartialWeeklyJumpThreshold || (newCycleResetJump && fraction-prevFraction>=NewCycleMinJump));
+                        if(partialWeeklyReset){
                             events.Add(new RefillEvent{
                                 Period=period,
                                 Id=state.Id,
@@ -157,7 +179,7 @@ internal sealed class RefillMonitor {
                             if(resetIso!="")state.LastNotifiedReset=resetIso;
                             dirty=true;
                         }
-                        if(newlyDepleted || state.LastFraction!=fraction || resetChanged)dirty=true;
+                        if(newlyDepleted || state.LastFraction!=fraction || resetTextChanged)dirty=true;
                         state.Depleted=true;
                         state.LastFraction=fraction;
                         state.ResetUtc=resetIso;
@@ -175,11 +197,11 @@ internal sealed class RefillMonitor {
                             dirty=true;
                         }
                     }else{
-                        // Suppress only intra-window jitter before the already-notified reset boundary;
-                        // a real >=5% jump back to 100% (e.g., an in-place Google bonus reset) or a new/cleared resetTime always notifies.
+                        // Suppress intra-window jitter (including ±15m server resetTime drift) before the already-notified
+                        // reset boundary; a real >=5% jump back to 100% (e.g., an in-place Google bonus reset) or a new/cleared resetTime always notifies.
                         bool significantJump=fraction-prevFraction>=EarlyJumpThreshold;
-                        bool duplicate=resetIso!="" && hasReset && now<parsedReset && !significantJump &&
-                            string.Equals(state.LastNotifiedReset,resetIso,StringComparison.Ordinal);
+                        bool sameNotifiedCycle=hasReset && now<parsedReset && SameResetWindow(state.LastNotifiedReset,parsedReset);
+                        bool duplicate=sameNotifiedCycle && !significantJump;
                         if(state.Depleted && !duplicate){
                             events.Add(new RefillEvent{
                                 Period=period,
@@ -244,13 +266,27 @@ internal sealed class RefillMonitor {
             EnsureLoaded();
             bool hasWeekly=includeAllModels?hasDepletedWeeklyAll:hasDepletedWeeklyGemini;
             if(!hasWeekly)return false;
-            return lastWeeklyCheckUtc==DateTimeOffset.MinValue || now-lastWeeklyCheckUtc>=WeeklyPatrolInterval;
+            return nextWeeklyCheckUtc==DateTimeOffset.MinValue || now>=nextWeeklyCheckUtc;
         }
     }
 
     internal void MarkWeeklyProbeStarted(DateTimeOffset now){
         lock(sync){
-            if(now>lastWeeklyCheckUtc)lastWeeklyCheckUtc=now;
+            var next=now.Add(WeeklyPatrolInterval);
+            if(next>nextWeeklyCheckUtc)nextWeeklyCheckUtc=next;
+        }
+    }
+
+    internal void MarkWeeklyProbeFailed(DateTimeOffset startedAt,DateTimeOffset now){
+        lock(sync){
+            // If a real observation succeeded while this probe was in flight, keep its 15-minute schedule.
+            if(lastObserveUtc>=startedAt)return;
+            if(weeklyFailureCount<WeeklyFailureBackoffSeconds.Length){
+                nextWeeklyCheckUtc=now.AddSeconds(WeeklyFailureBackoffSeconds[weeklyFailureCount]);
+                weeklyFailureCount++;
+            }else{
+                nextWeeklyCheckUtc=now.Add(WeeklyPatrolInterval);
+            }
         }
     }
 

@@ -281,6 +281,8 @@ internal static class CompanionAudit {
         Directory.CreateDirectory(dir);
         var toasts=new List<Tuple<string,string,bool,string>>();
         var chimes=new List<ChimeKind>();
+        var prevToastSink=DesktopAlert.TestToastSink;
+        var prevChimeSink=DesktopAlert.TestChimeSink;
         DesktopAlert.TestToastSink=(title,body,silent,tag)=>toasts.Add(Tuple.Create(title,body,silent,tag));
         DesktopAlert.TestChimeSink=kind=>chimes.Add(kind);
         try{
@@ -354,8 +356,8 @@ internal static class CompanionAudit {
                 type.GetField("leader",Private).SetValue(widget,false);
             }
         }finally{
-            DesktopAlert.TestToastSink=null;
-            DesktopAlert.TestChimeSink=null;
+            DesktopAlert.TestToastSink=prevToastSink;
+            DesktopAlert.TestChimeSink=prevChimeSink;
             if(Directory.Exists(dir))Directory.Delete(dir,true);
         }
     }

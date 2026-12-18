@@ -428,9 +428,66 @@ internal static class V07Audit {
             "early weekly reset detected even when observed at 96% after slight usage");
         Check(mon2.Observe(MakeQuotaPair(0.60m,r5h,0.94m,t0.AddDays(7).ToString("o")),t0.AddHours(4).AddMinutes(5)).Count==0,
             "subsequent spend after partial-jump detection never re-triggers");
-        // Small noise jitter (+0.3%) must NOT trigger false alarm.
+        // Small noise jitter (+0.3%) and mid-cycle rolling recovery (+6% at 30%->36% or 70%->76%) must NOT trigger false alarm.
         Check(mon2.Observe(MakeQuotaPair(0.60m,r5h,0.943m,t0.AddDays(7).ToString("o")),t0.AddHours(4).AddMinutes(6)).Count==0,
             "tiny upward rounding jitter does not trigger false weekly reset");
+        var monDrift=new RefillMonitor();
+        monDrift.Observe(MakeQuotaPair(0.90m,r5h,0.30m,rWk),t0);
+        Check(monDrift.Observe(MakeQuotaPair(0.90m,r5h,0.36m,t0.AddDays(5).AddMinutes(3).ToString("o")),t0.AddHours(1)).Count==0,
+            "mid-cycle rolling recovery (+6% below floor) does not trigger false weekly reset");
+        monDrift.Observe(MakeQuotaPair(0.90m,r5h,0.70m,rWk),t0.AddHours(2));
+        Check(monDrift.Observe(MakeQuotaPair(0.90m,r5h,0.76m,t0.AddDays(5).AddMinutes(4).ToString("o")),t0.AddHours(3)).Count==0,
+            "mid-cycle rolling recovery (+6% below 15% partial jump threshold) does not trigger false weekly reset");
+        // Same-cycle server resetTime drift (±3 min) with small 99.5% -> 100% jitter must NOT fire duplicate refill toast.
+        var monSameCycle=new RefillMonitor();
+        monSameCycle.Observe(MakeQuotaPair(0.70m,t0.AddMinutes(-5).ToString("o"),0.80m,rWk),t0.AddMinutes(-10));
+        Check(monSameCycle.Observe(MakeQuotaPair(1.0m,t0.AddHours(5).ToString("o"),0.80m,rWk),t0).Count==1,
+            "initial 5h refill notifies once");
+        monSameCycle.Observe(MakeQuotaPair(0.995m,t0.AddHours(5).AddMinutes(3).ToString("o"),0.80m,rWk),t0.AddMinutes(5));
+        Check(monSameCycle.Observe(MakeQuotaPair(1.0m,t0.AddHours(5).AddMinutes(4).ToString("o"),0.80m,rWk),t0.AddMinutes(6)).Count==0,
+            "small 99.5%->100% jitter with drifted resetTime within ±15m does not duplicate refill toast");
+
+        // High-balance partial weekly reset (88% -> 98%, +10% < 15%) STILL triggers when resetTime advances >=12h (new cycle confirmed).
+        var monHigh=new RefillMonitor();
+        monHigh.Observe(MakeQuotaPair(0.90m,r5h,0.88m,rWk),t0);
+        var highReset=monHigh.Observe(MakeQuotaPair(0.90m,r5h,0.98m,t0.AddDays(7).ToString("o")),t0.AddHours(1));
+        Check(highReset.Count==1 && highReset[0].IsEarlyReset && highReset[0].PreviousFraction==0.88m && highReset[0].NewFraction==0.98m,
+            "high-balance partial weekly reset triggers when resetTime advances into a new cycle");
+        // Downward spend with shifted resetTime must NOT trigger.
+        Check(monHigh.Observe(MakeQuotaPair(0.90m,r5h,0.95m,t0.AddDays(9).ToString("o")),t0.AddHours(2)).Count==0,
+            "downward spend never triggers weekly reset even if resetTime advances");
+
+        // Cold-start / transient daemon failure retries at 30s -> 60s -> 120s, then settles back to 15-min patrol.
+        var monBackoff=new RefillMonitor();
+        monBackoff.Observe(MakeQuotaPair(0.90m,r5h,0.40m,rWk),t0);
+        var p1=t0.AddMinutes(16);
+        Check(monBackoff.ShouldProbeWeeklyReset(p1,false),"weekly patrol due at +16m");
+        monBackoff.MarkWeeklyProbeStarted(p1);
+        monBackoff.MarkWeeklyProbeFailed(p1,p1.AddSeconds(2));
+        Check(!monBackoff.ShouldProbeWeeklyReset(p1.AddSeconds(25),false) && monBackoff.ShouldProbeWeeklyReset(p1.AddSeconds(33),false),
+            "first failed weekly probe retries after 30s");
+        var p2=p1.AddSeconds(33);
+        monBackoff.MarkWeeklyProbeStarted(p2);
+        monBackoff.MarkWeeklyProbeFailed(p2,p2.AddSeconds(2));
+        Check(!monBackoff.ShouldProbeWeeklyReset(p2.AddSeconds(50),false) && monBackoff.ShouldProbeWeeklyReset(p2.AddSeconds(63),false),
+            "second failed weekly probe retries after 60s");
+        var p3=p2.AddSeconds(63);
+        monBackoff.MarkWeeklyProbeStarted(p3);
+        monBackoff.MarkWeeklyProbeFailed(p3,p3.AddSeconds(2));
+        Check(!monBackoff.ShouldProbeWeeklyReset(p3.AddSeconds(110),false) && monBackoff.ShouldProbeWeeklyReset(p3.AddSeconds(123),false),
+            "third failed weekly probe retries after 120s");
+        var p4=p3.AddSeconds(123);
+        monBackoff.MarkWeeklyProbeStarted(p4);
+        monBackoff.MarkWeeklyProbeFailed(p4,p4.AddSeconds(2));
+        Check(!monBackoff.ShouldProbeWeeklyReset(p4.AddMinutes(10),false) && monBackoff.ShouldProbeWeeklyReset(p4.AddMinutes(16),false),
+            "after 3 consecutive failures, patrol settles calmly back to 15-minute interval");
+        // Race guard: a newer Observe during an in-flight failed probe keeps its 15-min schedule.
+        var p5=p4.AddMinutes(16);
+        monBackoff.MarkWeeklyProbeStarted(p5);
+        monBackoff.Observe(MakeQuotaPair(0.90m,r5h,0.38m,rWk),p5.AddSeconds(1));
+        monBackoff.MarkWeeklyProbeFailed(p5,p5.AddSeconds(3));
+        Check(!monBackoff.ShouldProbeWeeklyReset(p5.AddMinutes(5),false),
+            "stale failed probe never shortens patrol after a newer Observe succeeded");
 
         // 3. In-place bonus reset back to 100% with identical resetTime still notifies if real >=5% jump occurred.
         var mon3=new RefillMonitor();
@@ -457,6 +514,7 @@ internal static class V07Audit {
         string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-v07-weekly-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var toasts=new List<Tuple<string,string,bool,string>>();
+        var prevToastSink=DesktopAlert.TestToastSink;
         DesktopAlert.TestToastSink=(title,body,silent,tag)=>toasts.Add(Tuple.Create(title,body,silent,tag));
         try{
             string alertsFile=System.IO.Path.Combine(dir,"alerts.txt");
@@ -487,6 +545,9 @@ internal static class V07Audit {
                     "early weekly reset fires weeklyreset toast even when RefillToast=false");
                 Check(type.GetField("pendingWeeklyReset",Private).GetValue(widget)!=null,
                     "background early weekly reset queues celebratory bubble for foreground return");
+                var until=(DateTime)type.GetField("pendingWeeklyResetUntil",Private).GetValue(widget);
+                Check(until>DateTime.UtcNow.AddHours(20),
+                    "deferred weekly reset celebration stays valid for 24h while away from Antigravity");
 
                 // Simulate foreground CheckActivity delivering the queued bubble once.
                 type.GetField("checkingApproval",Private).SetValue(widget,true);
@@ -495,10 +556,19 @@ internal static class V07Audit {
                 var content=(Viewbox)type.GetField("bubbleContent",Private).GetValue(widget);
                 Check(content.Child is BalanceCard && type.GetField("pendingWeeklyReset",Private).GetValue(widget)==null,
                     "returning to foreground renders deferred weekly reset BalanceCard and clears queue");
+
+                // 7. Scheduled (non-early) weekly reset ALSO routes to weeklyreset toast + deferred bubble even when RefillToast=true.
+                toasts.Clear();
+                type.GetField("alerts",Private).SetValue(widget,new AlertSettings{RefillToast=true,WeeklyResetAlert=true});
+                widget.HandleQuotaGroups(MakeQuotaPair(1.0m,"",0.20m,now.AddMinutes(-5).ToString("o")));
+                widget.HandleQuotaGroups(MakeQuotaPair(1.0m,"",1.0m,""));
+                Check(toasts.Count==1 && toasts[0].Item4=="weeklyreset" && toasts[0].Item1.Contains("每周额度已重置") &&
+                      type.GetField("pendingWeeklyReset",Private).GetValue(widget)!=null,
+                    "scheduled weekly reset routes to dedicated weeklyreset toast and deferred bubble even when RefillToast=true");
                 type.GetField("leader",Private).SetValue(widget,false);
             }
         }finally{
-            DesktopAlert.TestToastSink=null;
+            DesktopAlert.TestToastSink=prevToastSink;
             if(Directory.Exists(dir))Directory.Delete(dir,true);
         }
     }
@@ -726,6 +796,7 @@ internal static class V07Audit {
         Directory.CreateDirectory(turnsDir);
         Directory.CreateDirectory(profileDir);
         var toasts=new List<Tuple<string,string,bool,string>>();
+        var prevToastSink=DesktopAlert.TestToastSink;
         DesktopAlert.TestToastSink=(t,b,s,tag)=>toasts.Add(Tuple.Create(t,b,s,tag));
         try{
             // Verify TurnUsage.IsMetaSubagent also ignores all-zero parentConversationId.
@@ -785,7 +856,114 @@ internal static class V07Audit {
                     "ApprovalChanged(false) immediately hides approvalBadgePill");
             }
         }finally{
-            DesktopAlert.TestToastSink=null;
+            DesktopAlert.TestToastSink=prevToastSink;
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void TestMicroAnimationsAndDoze(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-micro-anim-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            // 1. AlertSettings.MicroAnim default & persistence
+            string cfg=System.IO.Path.Combine(dir,"alerts.txt");
+            var def=AlertSettings.Load(cfg);
+            Check(def.MicroAnim,"MicroAnim defaults to true");
+            def.MicroAnim=false;
+            def.Save(cfg);
+            var reloaded=AlertSettings.Load(cfg);
+            Check(!reloaded.MicroAnim,"MicroAnim=false persists and reloads cleanly");
+
+            // 2. MascotMedia doze image loading & expression priority (pressed > lowWeekly > blink/doze > idle)
+            using(var widget=new Widget(null,w=>null,System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var portrait=(Image)type.GetField("portrait",Private).GetValue(widget);
+                var alerts=(AlertSettings)type.GetField("alerts",Private).GetValue(widget);
+                var zzzOverlay=(Canvas)type.GetField("zzzOverlay",Private).GetValue(widget);
+
+                var idleSrc=portrait.Source;
+                Check(media.HasDozeImage(),"Gemini .doze.png loads cleanly");
+                media.SetDozing(true);
+                var dozeSrc=portrait.Source;
+                Check(!ReferenceEquals(dozeSrc,idleSrc),"SetDozing(true) swaps portrait to sleeping sprite");
+
+                // Low weekly derp expression overrides dozing so warning is never hidden
+                media.SetLowWeekly(true);
+                Check(!ReferenceEquals(portrait.Source,dozeSrc),"low weekly expression takes priority over dozing");
+                media.SetLowWeekly(false);
+                Check(ReferenceEquals(portrait.Source,dozeSrc),"clearing low weekly restores dozing sprite");
+
+                // Pressed overrides dozing
+                media.SetPressed(true);
+                Check(!ReferenceEquals(portrait.Source,dozeSrc),"pressed expression takes priority over dozing");
+                media.SetPressed(false);
+                media.SetDozing(false);
+                Check(ReferenceEquals(portrait.Source,idleSrc),"SetDozing(false) restores idle sprite");
+
+                // Dedicated ear-still .blink.png loads for Gemini and is distinct from both idle and drooped-ear doze
+                Check(media.HasBlinkImage(),"Gemini dedicated .blink.png loads cleanly");
+                media.SetBlinking(true);
+                var blinkSrc=portrait.Source;
+                Check(!ReferenceEquals(blinkSrc,idleSrc) && !ReferenceEquals(blinkSrc,dozeSrc),
+                    "SetBlinking(true) uses dedicated ear-still .blink.png rather than drooped-ear .doze.png");
+                media.SetBlinking(false);
+                Check(ReferenceEquals(portrait.Source,idleSrc),"SetBlinking(false) restores idle sprite");
+
+                // Verify Carbon, Argon, Hydrogen, Claude娘 .doze.png assets also load
+                foreach(string model in new[]{"Carbon","Argon","Hydrogen","Claude娘"}){
+                    media.Select(model,model);
+                    Check(media.HasDozeImage(),model+" .doze.png loads cleanly");
+                }
+                // Verify switching to any Claude model automatically selects Claude娘 with all 4 expressions
+                media.Select("Claude Sonnet 4.5",null);
+                var claudeIdle=portrait.Source;
+                Check(!ReferenceEquals(claudeIdle,idleSrc),"Claude Sonnet 4.5 automatically switches to Claude娘 idle sprite");
+                media.SetPressed(true);
+                var claudePressed=portrait.Source;
+                Check(!ReferenceEquals(claudePressed,claudeIdle),"Claude娘 loads .pressed.png");
+                media.SetPressed(false);
+                media.SetLowWeekly(true);
+                var claudeLow=portrait.Source;
+                Check(!ReferenceEquals(claudeLow,claudeIdle) && !ReferenceEquals(claudeLow,claudePressed),"Claude娘 loads .low.png");
+                media.SetLowWeekly(false);
+                media.SetDozing(true);
+                var claudeDoze=portrait.Source;
+                Check(!ReferenceEquals(claudeDoze,claudeIdle) && !ReferenceEquals(claudeDoze,claudeLow),"Claude娘 loads .doze.png");
+                media.SetDozing(false);
+                media.Select(null,"Gemini");
+
+                // 3. 10-minute idle enters dozing visual + Zzz, NoteActivity wakes cleanly, MicroAnim=false stops it
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("placedBoundsWidth",Private).SetValue(widget,180.0);
+                type.GetField("placedMascotLocalX",Private).SetValue(widget,20.0);
+                type.GetField("placedMascotLocalY",Private).SetValue(widget,30.0);
+                type.GetField("placedMascotWidth",Private).SetValue(widget,130.0);
+                alerts.MicroAnim=true;
+                widget.NoteActivity(false);
+                var lastAct=(TimeSpan)type.GetField("lastActivityAt",Private).GetValue(widget);
+
+                widget.StepMicroAnimations(lastAct+TimeSpan.FromMinutes(4));
+                Check(!widget.IsDozingVisual && !media.IsDozing,"does not doze before 5-minute idle timeout");
+
+                widget.StepMicroAnimations(lastAct+Widget.DozeIdleTimeout);
+                Check(widget.IsDozingVisual && media.IsDozing && zzzOverlay.Visibility==Visibility.Visible,
+                    "enters dozing visual with Zzz after 5 minutes idle");
+
+                widget.NoteActivity(false);
+                Check(!widget.IsDozingVisual && !media.IsDozing && zzzOverlay.Visibility==Visibility.Collapsed,
+                    "NoteActivity immediately wakes mascot and hides Zzz");
+
+                widget.StepMicroAnimations(lastAct+Widget.DozeIdleTimeout+TimeSpan.FromMinutes(15));
+                Check(widget.IsDozingVisual,"re-enters dozing after prolonged idle");
+                alerts.MicroAnim=false;
+                widget.StepMicroAnimations(lastAct+Widget.DozeIdleTimeout+TimeSpan.FromMinutes(16));
+                Check(!widget.IsDozingVisual && !media.IsDozing && zzzOverlay.Visibility==Visibility.Collapsed,
+                    "disabling MicroAnim immediately stops dozing and hides Zzz");
+            }
+        }finally{
             if(Directory.Exists(dir))Directory.Delete(dir,true);
         }
     }
@@ -800,6 +978,7 @@ internal static class V07Audit {
         TestLowWeeklyDerpExpression();
         TestSubagentDoesNotPoisonParallel();
         TestSecondAuditHardening();
-        Console.WriteLine("PASS v0.8.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency, cancel self-healing, weekly reset alert, low-weekly derp, subagent isolation, audit hardening & SettingsWindow");
+        TestMicroAnimationsAndDoze();
+        Console.WriteLine("PASS v0.8.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency, cancel self-healing, weekly reset alert, low-weekly derp, subagent isolation, audit hardening, micro-animations & SettingsWindow");
     }
 }

@@ -68,6 +68,11 @@ internal sealed class SoundEditor : EditorWindow {
         try{
             await settings.SaveAsync(enabled,press,release,closing.Token);
             if(!closed && !closing.IsCancellationRequested)Close();
+        }catch(InvalidDataException e){
+            if(!closed && !closing.IsCancellationRequested){
+                status.Text=string.IsNullOrWhiteSpace(e.Message)?"保存失败，请检查音频文件后重试。":e.Message;
+                status.ToolTip=e.Message;
+            }
         }catch(Exception e){
             if(!closed && !closing.IsCancellationRequested){
                 status.Text="保存失败，请检查音频文件后重试。";status.ToolTip=e.Message;

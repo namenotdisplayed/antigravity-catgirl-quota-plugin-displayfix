@@ -12,6 +12,7 @@ using System.Runtime.InteropServices;
 
 class Regression {
     [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr child);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr w,uint relation);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr w,int index);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int width,int height,uint flags);
     static void Check(bool value,string message){if(!value)throw new Exception(message);}
@@ -444,12 +445,17 @@ class Regression {
                 var place=type.GetMethod("Place",flags);
                 place.Invoke(widget,new object[]{true});
                 var child=(System.Windows.Interop.HwndSource)System.Windows.PresentationSource.FromVisual(widget);
-                Check(GetParent(child.Handle)==host.Handle && (GetWindowLong(child.Handle,-16)&0x40000000)!=0,"native child parent and style");
-                Check(child.CompositionTarget.UsesPerPixelOpacity,"per-pixel transparency enabled on child");
+                Check(GetWindow(child.Handle,4)==host.Handle
+                    && (GetWindowLong(child.Handle,-16)&unchecked((int)0x80000000))!=0
+                    && (GetWindowLong(child.Handle,-16)&0x40000000)==0
+                    && (GetWindowLong(child.Handle,-20)&0x08080080)==0x08080080,
+                    "owned top-level layered popup owner and styles");
+                Check(child.CompositionTarget.UsesPerPixelOpacity,"per-pixel transparency enabled on popup");
                 var before=widget.PointToScreen(new System.Windows.Point());
                 Check(SetWindowPos(host.Handle,IntPtr.Zero,-7877,-7921,0,0,0x15),"move parent");
+                PumpFor(40);
                 var delta=widget.PointToScreen(new System.Windows.Point())-before;
-                Check(delta.X==123 && delta.Y==79,"child should move immediately with parent while timer is stopped");
+                Check(delta.X==123 && delta.Y==79,"owned popup should move immediately via WinEvent hook while timer is stopped");
                 widget.UpdateLayout();TestPressFeedback(widget,button);TestPaperFlip(widget,button);
                 var message=(TextBlock)type.GetField("message",flags).GetValue(widget);
                 type.GetMethod("ShowNotice",flags).Invoke(widget,new object[]{"usage test"});
@@ -554,7 +560,7 @@ class Regression {
                     Check(Equals(type.GetField("hostPid",flags).GetValue(widget),parentPid),"attach binds verified identity to current host");
                     place.Invoke(widget,new object[]{true});widget.UpdateLayout();
                     var attached=(System.Windows.Interop.HwndSource)System.Windows.PresentationSource.FromVisual(widget);
-                    Check(GetParent(attached.Handle)==secondHost.Handle && child.IsDisposed,"switching hosts replaces the native child");
+                    Check(GetWindow(attached.Handle,4)==secondHost.Handle && child.IsDisposed,"switching hosts replaces the owned popup");
                     menu.PlacementTarget=button;
                     menu.IsOpen=true;PumpFor(60);
                     Check(menu.IsOpen && System.Windows.PresentationSource.FromVisual(menu)!=null,"context menu opens on child surface");
@@ -566,7 +572,7 @@ class Regression {
                 Check(!menu.IsOpen && type.GetField("inFlight",flags).GetValue(widget)==null,"release popup and pending query when replacing host");
                 place.Invoke(widget,new object[]{true});widget.UpdateLayout();
                 var restored=(System.Windows.Interop.HwndSource)System.Windows.PresentationSource.FromVisual(widget);
-                Check(GetParent(restored.Handle)==host.Handle,"reattach after previous parent closes");
+                Check(GetWindow(restored.Handle,4)==host.Handle,"reattach after previous owner closes");
                 menu.IsOpen=true;PumpFor(60);
                 var close=(MenuItem)menu.Items[menu.Items.Count-1];
                 Check(Equals(close.Header,"关闭猫猫"),"close action at the bottom of the menu");
@@ -670,6 +676,10 @@ class Regression {
     [STAThread] static int Main(string[] args){
         try{
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges",false);
+            // Globally mute real OS desktop toasts and chimes across all regression tests so no
+            // unit test can ever fire a false notification popup on the developer's desktop.
+            DesktopAlert.TestToastSink=(t,b,s,tag)=>{};
+            DesktopAlert.TestChimeSink=kind=>{};
             TestDock();TestLeftFlip();TestQuota();TestMascotMedia();
             // WPF async event handlers resume on the UI dispatcher.
             System.Threading.SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
@@ -679,13 +689,13 @@ class Regression {
             CompanionAudit.Run();
             LedgerAudit.Run();
             V07Audit.Run();
+            WindowsCompatAudit.Run();
             TestQuotaPost(false);TestQuotaPost(true);
             Task.WaitAll(Task.Run(()=>TestSlowBody("200 OK")),Task.Run(()=>TestSlowBody("503 Service Unavailable")));
             Console.WriteLine("PASS approval controls, turn estimation and concurrency, native child and movement, press/rebound, zoom, dock/flip, quota, reopen, MCP and timeout");
             return 0;
         }catch(Exception ex){
-            Console.Error.WriteLine("TEST_FAIL: "+ex.GetType().FullName+": "+ex.Message);
-            Console.Error.WriteLine(ex.StackTrace);
+            Console.Error.WriteLine("TEST_FAIL: "+ex);
             return 1;
         }
     }

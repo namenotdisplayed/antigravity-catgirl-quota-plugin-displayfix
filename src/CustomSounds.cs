@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Foundation;
@@ -18,6 +20,7 @@ internal sealed class CustomSounds {
     internal bool Enabled {get;private set;}
     internal SoundClip Press {get;private set;}
     internal SoundClip Release {get;private set;}
+    internal Func<string,string,CancellationToken,Task> TestTranscoderOverride {get;set;}
     internal CustomSounds(string folder){this.folder=folder;}
     internal void Load(){
         if(folder==null)return;
@@ -87,14 +90,80 @@ internal sealed class CustomSounds {
     static bool SameFile(SoundClip first,SoundClip second){
         return first!=null && second!=null && string.Equals(first.Path,second.Path,StringComparison.OrdinalIgnoreCase);
     }
-    async Task<SoundClip> Import(SoundClip clip,List<string> created,CancellationToken cancel){
-        if(clip==null || SameFile(clip,Press) || SameFile(clip,Release))return clip;
-        cancel.ThrowIfCancellationRequested();
-        string path=Path.Combine(folder,Guid.NewGuid().ToString("N")+".wav");
-        using(File.Create(path)){}
-        created.Add(path);
-        var source=await Finish(StorageFile.GetFileFromPathAsync(Path.GetFullPath(clip.Path)));
-        var destination=await Finish(StorageFile.GetFileFromPathAsync(Path.GetFullPath(path)));
+    static bool ReadExact(Stream stream,byte[] buffer,int count){
+        int read=0;
+        while(read<count){
+            int n=stream.Read(buffer,read,count-read);
+            if(n<=0)return false;
+            read+=n;
+        }
+        return true;
+    }
+    internal static bool TryInspectPcmWav(string path,out bool isFastPath48kStereo16){
+        isFastPath48kStereo16=false;
+        if(string.IsNullOrEmpty(path))return false;
+        try{
+            using(var fs=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read)){
+                if(fs.Length<44 || fs.Length>50L*1024*1024)return false;
+                var riff=new byte[12];
+                if(!ReadExact(fs,riff,12))return false;
+                if(BitConverter.ToUInt32(riff,0)!=0x46464952 || BitConverter.ToUInt32(riff,8)!=0x45564157)return false;
+                var chunk=new byte[8];
+                var fmt=new byte[16];
+                bool hasFmt=false,hasData=false;
+                ushort channels=0,blockAlign=0,bitsPerSample=0;
+                uint sampleRate=0,dataLength=0;
+                int count=0;
+                while(fs.Position<=fs.Length-8 && ++count<=256){
+                    if(!ReadExact(fs,chunk,8))return false;
+                    uint type=BitConverter.ToUInt32(chunk,0);
+                    uint length=BitConverter.ToUInt32(chunk,4);
+                    long dataStart=fs.Position;
+                    if(length>(ulong)(fs.Length-dataStart))return false;
+                    if(type==0x20746d66){ // "fmt "
+                        if(length<16 || length>4096 || !ReadExact(fs,fmt,16))return false;
+                        ushort tag=BitConverter.ToUInt16(fmt,0);
+                        ushort ch=BitConverter.ToUInt16(fmt,2);
+                        uint rate=BitConverter.ToUInt32(fmt,4);
+                        ushort align=BitConverter.ToUInt16(fmt,12);
+                        ushort bits=BitConverter.ToUInt16(fmt,14);
+                        if(tag!=1 || (ch!=1 && ch!=2) || rate<8000 || rate>192000 || (bits!=8 && bits!=16) || align!=ch*(bits/8))
+                            return false;
+                        hasFmt=true;channels=ch;sampleRate=rate;blockAlign=align;bitsPerSample=bits;
+                    }else if(type==0x61746164){ // "data"
+                        if(!hasFmt || length==0 || blockAlign==0 || (length%blockAlign)!=0)return false;
+                        hasData=true;dataLength=length;
+                        break;
+                    }
+                    long next=dataStart+(long)length+(long)(length&1);
+                    if(next>=fs.Length)break;
+                    fs.Position=next;
+                }
+                if(!hasFmt || !hasData)return false;
+                isFastPath48kStereo16=fs.Length>=48 && fs.Length<=1024*1024 &&
+                    channels==2 && sampleRate==48000 && bitsPerSample==16 && (dataLength%4)==0;
+                return true;
+            }
+        }catch(IOException){return false;}
+        catch(UnauthorizedAccessException){return false;}
+    }
+    static bool IsMissingMediaRuntime(Exception e){
+        if(e is TypeLoadException || e is PlatformNotSupportedException || e is BadImageFormatException || e is FileNotFoundException)
+            return true;
+        var com=e as COMException;
+        if(com!=null){
+            int hr=com.HResult;
+            return hr==unchecked((int)0x80040154) // REGDB_E_CLASSNOTREG
+                || hr==unchecked((int)0x80040111) // CLASS_E_CLASSNOTAVAILABLE
+                || hr==unchecked((int)0x80004002) // E_NOINTERFACE
+                || hr==unchecked((int)0xC00D36B0); // MF_E_PLATFORM_NOT_INITIALIZED
+        }
+        return false;
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static async Task TranscodeWithWinRtAsync(string fullSource,string fullDestination,CancellationToken cancel){
+        var source=await Finish(StorageFile.GetFileFromPathAsync(fullSource));
+        var destination=await Finish(StorageFile.GetFileFromPathAsync(fullDestination));
         var profile=MediaEncodingProfile.CreateWav(AudioEncodingQuality.High);
         profile.Audio=AudioEncodingProperties.CreatePcm(48000,2,16);
         var job=await Finish(new MediaTranscoder().PrepareFileTranscodeAsync(source,destination,profile));
@@ -105,7 +174,40 @@ internal sealed class CustomSounds {
             try{op.GetResults();completion.TrySetResult(true);}catch(Exception e){completion.TrySetException(e);}
         };
         using(cancel.Register(operation.Cancel)){await completion.Task;}
-        return new SoundClip(path,clip.Name);
+    }
+    async Task<SoundClip> Import(SoundClip clip,List<string> created,CancellationToken cancel){
+        if(clip==null || SameFile(clip,Press) || SameFile(clip,Release))return clip;
+        cancel.ThrowIfCancellationRequested();
+        string fullSource=Path.GetFullPath(clip.Path);
+        if(!File.Exists(fullSource))throw new FileNotFoundException("找不到指定的音频文件。",fullSource);
+        bool isFastPath;
+        bool isValidPcmWav=TryInspectPcmWav(fullSource,out isFastPath);
+        string path=Path.Combine(folder,Guid.NewGuid().ToString("N")+".wav");
+        created.Add(path);
+        if(isValidPcmWav && isFastPath){
+            // Already matches GestureOutput's 48kHz/16-bit/stereo PCM fast path: skip WinRT MediaTranscoder
+            // so Windows N/KN/LTSC editions without Media Feature Pack import cleanly with zero overhead.
+            File.Copy(fullSource,path,true);
+            return new SoundClip(path,clip.Name);
+        }
+        using(File.Create(path)){}
+        try{
+            var transcoder=TestTranscoderOverride;
+            if(transcoder!=null)await transcoder(fullSource,path,cancel);
+            else await TranscodeWithWinRtAsync(fullSource,Path.GetFullPath(path),cancel);
+            return new SoundClip(path,clip.Name);
+        }catch(OperationCanceledException){throw;}
+        catch(Exception e){
+            if(isValidPcmWav){
+                // Media Foundation unavailable (e.g. Windows N/KN/LTSC): fall back to direct PCM WAV copy
+                // which GestureOutput plays via winmm.dll.
+                File.Copy(fullSource,path,true);
+                return new SoundClip(path,clip.Name);
+            }
+            if(IsMissingMediaRuntime(e))
+                throw new InvalidDataException("系统缺少媒体解码组件（Windows N/KN 或精简版 LTSC 常见），请改用标准 .wav 音频或安装媒体功能包。",e);
+            throw;
+        }
     }
     static Task<T> Finish<T>(IAsyncOperation<T> operation){
         var completion=new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Web.Script.Serialization;
 
@@ -15,12 +16,23 @@ internal static class Program {
         if(args.Length==1 && (args[0]=="--turn-start" || args[0]=="--turn-end")){
             try{using(var reader=new StreamReader(Console.OpenStandardInput(),Encoding.UTF8))
                 TurnUsage.HandleHook(reader.ReadToEnd(),args[0]=="--turn-end");}
-            catch(Exception e){Console.Error.WriteLine("QuotaBuddy: "+e.GetType().Name);}
+            catch(Exception e){ErrorLog.Write("Hook",e);Console.Error.WriteLine("QuotaBuddy: "+e.GetType().Name);}
             Console.WriteLine("{}");return 0;
         }
         if(args.Length!=1 || args[0]!="--mcp") return 2;
+        AppDomain.CurrentDomain.UnhandledException+=(s,e)=>{
+            var ex=e.ExceptionObject as Exception;
+            if(ex!=null)ErrorLog.Write("UnhandledException",ex);
+            else if(e.ExceptionObject!=null)ErrorLog.Write("UnhandledException",e.ExceptionObject.ToString());
+        };
+        TaskScheduler.UnobservedTaskException+=(s,e)=>{
+            if(e.Exception!=null)ErrorLog.Write("UnobservedTask",e.Exception);
+        };
         AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges",false);
         var app=new Application();
+        app.DispatcherUnhandledException+=(s,e)=>{
+            if(e.Exception!=null)ErrorLog.Write("Dispatcher",e.Exception);
+        };
         app.ShutdownMode=ShutdownMode.OnExplicitShutdown;
         var widget=new Widget();
         var input=new Thread(()=>Serve(app,widget));
@@ -143,7 +155,7 @@ internal static class Program {
                 balance.Groups=Quota.Groups(json,includeAll);
                 return balance.Groups.Count==0?"服务未返回可显示的套餐额度。":null;
             });
-            if(balance.Error==null && balance.Groups!=null && widget!=null)widget.ObserveQuota(balance.Groups,includeAll);
+            if(balance.Error==null && balance.Groups!=null && widget!=null && widget.IsLeader)widget.ObserveQuota(balance.Groups,includeAll);
         }catch(Exception){balance.Error="读取套餐额度失败。";}
         return balance;
     }
@@ -170,7 +182,7 @@ internal static class Program {
                             var options=req.ContainsKey("params") ? req["params"] as Dictionary<string,object>:null;
                             var v=options!=null && options.ContainsKey("protocolVersion")?Convert.ToString(options["protocolVersion"]):"";
                             if(v!="2024-11-05" && v!="2025-03-26" && v!="2025-06-18" && v!="2025-11-25") v="2025-11-25";
-                            result=new {protocolVersion=v,capabilities=new {tools=new {}},serverInfo=new {name="antigravity-catgirl-quota-plugin",version="0.8.0"}};
+                            result=new {protocolVersion=v,capabilities=new {tools=new {}},serverInfo=new {name="antigravity-catgirl-quota-plugin",version="0.8.3"}};
                             break;
                         case "ping": result=new {};break;
                         case "tools/list": result=ListTools(); break;

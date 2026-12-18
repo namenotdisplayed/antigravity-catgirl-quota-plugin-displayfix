@@ -2,11 +2,11 @@
 
 **Antigravity Catgirl Quota Plugin** · Windows x64
 
-> **Display Fix 分支说明**：本仓库基于原版 [MC-10086/antigravity-catgirl-quota-plugin](https://github.com/MC-10086/antigravity-catgirl-quota-plugin) 修复了以下桌面端兼容问题，已同步合并上游 `v0.8.0` 更新并重新编译预置 `scripts/QuotaBuddy.exe`：
-> 1. **修复立绘被遮挡**：部分 Windows 10/11 及显卡环境下「右键菜单可弹出但猫猫立绘不可见」。原版使用 `WS_CHILD` 透明子窗口挂载到 `Antigravity`（`Chrome_WidgetWin_1`），会被 Chromium DirectComposition（`Intermediate D3D Window`）遮挡；本分支改为由宿主 `Owner` 拥有的顶层透明浮窗（`WS_POPUP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`），并通过 `ClientToScreen` 与 `GW_OWNER` 同步跟随宿主位置与状态。
-> 2. **修复发送消息后立绘回退默认角色**：在 Antigravity 对话进行中，模型按钮的 UIA 名称会附带 `. Applies to /btw and messages sent after this turn` 提示后缀，导致模型名匹配失败并短暂回退为默认 Gemini 形象；现已在 [src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs) 中剥离该后缀。
-> 3. **修复 Orchestrator 模式下无法跟随切换立绘**：Orchestrator 模式下模型按钮 UIA 名称会带有 `Orchestrator ` 前缀（如 `Orchestrator Gemini 4 Carbon Low`），现已在 [src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs) 中剥离该前缀。
-> 4. **新增 Claude 角色与专属语录**：所有含 Claude 的模型自动切换 Claude 立绘（含按压、低额度及特殊台词捂嘴表情）；Claude 形象下随机语录使用独立列表（默认「好模型...」「臭外地的」「你是中国人，对吧？」「侬身榔相耶股中国宁密道」），触发「侬身榔相耶股中国宁密道」时立绘同步切换为捂嘴瞪眼表情，可在 设置中心 → 音效与语录 → Claude 专属语录 中增删与恢复默认，保存在 `%LOCALAPPDATA%\QuotaBuddy\claude-quotes.txt`。
+> **Display Fix 分支说明**：本仓库基于原版 [MC-10086/antigravity-catgirl-quota-plugin](https://github.com/MC-10086/antigravity-catgirl-quota-plugin)，已同步上游 `v0.8.3`，并在其上保留以下改动，预置 `scripts/QuotaBuddy.exe` 已重新编译：
+> 1. **立绘遮挡修复**：本分支最早提出的 Owned `WS_POPUP` 方案已由上游 v0.8.1 正式采纳，现直接使用上游实现。
+> 2. **修复发送消息后立绘回退默认角色**：剥离模型按钮 UIA 名称中的 `. Applies to /btw and messages sent after this turn` 提示后缀（[src/ModelSelectorEvents.cs](src/ModelSelectorEvents.cs)）。
+> 3. **修复 Orchestrator 模式下无法跟随切换立绘**：剥离 `Orchestrator ` 前缀（如 `Orchestrator Gemini 4 Carbon Low`）。
+> 4. **Claude娘 专属语录与捂嘴表情**：Claude娘 形象下随机语录使用独立列表（默认「好模型...」「臭外地的」「你是中国人，对吧？」「侬身榔相耶股中国宁密道」），抽到「侬身榔相耶股中国宁密道」时立绘切换为捂嘴瞪眼表情 `assets/claude.cover.png`；可在 设置中心 → 音效与语录 → Claude 专属语录 中增删与恢复默认，保存在 `%LOCALAPPDATA%\QuotaBuddy\claude-quotes.txt`。早期自制 Claude 立绘已归档至 `archive/claude-custom/`。
 
 一只住在 Google Antigravity 桌面窗口边缘的猫猫。点它就能在气泡中查看套餐的五小时和每周剩余额度（多模型分组支持胶囊页签点按 / 滚轮切换）、单轮对话消耗与重置倒计时，右键可打开「用量账本与趋势」查看近 7 天消耗柱状图与模型耗额排行；周额度低于 15% 时 4 只内置猫猫会自动切换**「傻化」失神流口水表情**；支持**官方 / 提前每周额度重置提醒**、**黑体粗体自适应椭圆语录排版**、**边缘迷你探头模式**、**零门槛自定义 PNG 皮肤包（自动 Alpha 裁切）**、**多会话并发感知与待审批窗口一键切窗**以及**统一深浅设置中心**；拖动换边支持二维纸片翻转动画，AI 干活时轻轻呼吸陪伴，需要审批、额度满血或收到每周重置时在 Windows 右下角弹出原生通知，还支持 Agent 通过 MCP 主动让猫猫报喜或读取余额。
 
@@ -35,8 +35,8 @@ agy plugin list --json
 也可以下载 Release 中的 Windows x64 ZIP 和同名 `.sha256` 文件。用下面的命令计算 ZIP 的 SHA-256，与校验文件中的值比对，再解压到一个新文件夹并安装：
 
 ```powershell
-Get-FileHash .\antigravity-catgirl-quota-plugin-0.8.0-windows-x64.zip -Algorithm SHA256
-Expand-Archive .\antigravity-catgirl-quota-plugin-0.8.0-windows-x64.zip -DestinationPath .\antigravity-catgirl-quota-plugin
+Get-FileHash .\antigravity-catgirl-quota-plugin-0.8.3-windows-x64.zip -Algorithm SHA256
+Expand-Archive .\antigravity-catgirl-quota-plugin-0.8.3-windows-x64.zip -DestinationPath .\antigravity-catgirl-quota-plugin
 agy plugin install .\antigravity-catgirl-quota-plugin
 ```
 
@@ -49,11 +49,11 @@ agy plugin install .\antigravity-catgirl-quota-plugin
 | 左键点猫猫 | 弹出矢量思考气泡显示额度和重置倒计时（圆角进度环按余量自动分色：充足绿、`15%～40%` 琥珀黄、`<15%` 珊瑚红胶囊预警；未使用满额周期提示「满额 · 使用后开始计时」）。开启全部模型时顶部自动出现胶囊页签，支持点击或滚轮切换 Gemini / Claude / GPT 分组。再点收起，空闲 5 秒自动收起。 |
 | 手动收起额度后，1 秒内再点 | 随机说一句语录（内置 14 条，采用黑体加粗 + 椭圆弦宽二分自适应大字号铺满气泡）。点击猫猫可收起语录，空闲 5 秒也会自动收起。语录收起后，下次点击猫猫显示额度。语录按内容避重，设置中心支持添加、删除与「恢复默认」。 |
 | 拖动猫猫并松手 | 吸附到最近的窗口边缘，切换左右朝向时播放二维竖轴纸片翻转动画，并自动记住停靠位置。 |
-| 右键 → 角色形象 | 跟随当前模型（切模型自动换装并轻弹跳；当前模型周额度 `<15%` 时自动切换专属傻化流口水表情，按压仍保留 `> <` 表情），或固定为 Gemini、Hydrogen、Carbon、Argon 及已导入的社区自定义 PNG 皮肤（子菜单含迷你圆形头像）。 |
+| 右键 → 角色形象 | 跟随当前模型（切 Gemini / Hydrogen / Carbon / Argon 或任意 Claude 模型自动换装并轻弹跳；当前模型周额度 `<15%` 时自动切换专属傻化流口水表情，按压仍保留 `> <` 表情），或固定为 Gemini、Hydrogen、Carbon、Argon、Claude娘 及已导入的社区自定义 PNG 皮肤（子菜单含迷你圆形头像）。 |
 | 右键 → 边缘迷你探头 | 默认关闭；开启后空闲时猫猫贴紧底边缩回只露猫耳与额头，旁边附带微型三色配额胶囊，绝不遮挡代码与输入框；鼠标移入或收到消息时丝滑展开。 |
 | 右键 → 用量账本与趋势 | 打开本地配额消耗账本，查看今日／近 7 天／全部累计消耗 KPI、近 7 天消耗趋势柱状图（默认按每周额度展示，支持一键切换五小时额度）、模型耗额排行与近期每轮明细，结算后自动实时刷新并跟随深浅主题。 |
 | 右键 → 显示全部模型额度 | 开关是否同时展示与统计非 Gemini（如 Claude / GPT）模型分组额度；气泡内自动切换为紧凑胶囊页签，零缩放不糊字，并联动影响单轮消耗、回满／周重置监测、低周额傻化与 MCP 工具。 |
-| 右键 → 设置中心… | 打开深浅自适应统一设置面板，集中管理缩放（50%～200%）、左右换边停靠、迷你探头、一键导入透明 PNG 自定义皮肤、多会话并发审批开关、满血与官方提前每周重置提醒、内置 4 组轻提示音试听以及自定义音效与随机语录。 |
+| 右键 → 设置中心… | 打开深浅自适应统一设置面板，集中管理缩放（50%～200%）、左右换边停靠、迷你探头、软件渲染兼容模式、轻量微动画（耳不动待机眨眼 / 工作中抖耳 / 空闲 5 分钟垂耳打瞌睡 + Zzz）、打开有界错误日志、一键导入透明 PNG 自定义皮肤、多会话并发审批开关、满血与官方提前每周重置提醒、内置 4 组轻提示音试听以及自定义音效与随机语录。 |
 | 点击头顶并发／待批角标 | 多任务并行（`N 任务`）或后台窗口等待批准（`待批 N`）时，点角标展开多会话聚合气泡，点击条目一键切到对应 Antigravity 窗口。 |
 | 右键 → 关闭猫猫 | 仅对本次运行生效，重启 Antigravity 后会再次显示。 |
 

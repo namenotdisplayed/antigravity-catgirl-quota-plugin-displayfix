@@ -27,13 +27,15 @@ internal sealed class MascotMedia {
     readonly Dictionary<string,Profile> models;
     readonly ImageSource defaultImage,defaultPressedImage;
     readonly string defaultImageName;
-    ImageSource defaultLowImage;
-    bool defaultLowLoaded;
-    ImageSource idleImage,pressedImage,lowImage,quoteExpressionImage;
-    bool lowLoaded;
+    ImageSource defaultLowImage,defaultDozeImage,defaultBlinkImage;
+    bool defaultLowLoaded,defaultDozeLoaded,defaultBlinkLoaded;
+    ImageSource idleImage,pressedImage,lowImage,dozeImage,blinkImage,quoteExpressionImage;
+    bool lowLoaded,dozeLoaded,blinkLoaded;
     string currentSkinImageName,quoteExpressionSuffix;
-    bool isPressed,isLowWeekly;
+    bool isPressed,isLowWeekly,isBlinking,isDozing;
     internal bool IsLowWeekly {get{return isLowWeekly;}}
+    internal bool IsDozing {get{return isDozing;}}
+    internal bool IsBlinking {get{return isBlinking;}}
     internal bool IsClaudeSkin {get{return selectedCustomKey==null && string.Equals(currentSkinImageName,"claude.png",StringComparison.OrdinalIgnoreCase);}}
     readonly Stretch defaultStretch;
     readonly string defaultSound,defaultPressSound;
@@ -134,7 +136,7 @@ internal sealed class MascotMedia {
                 var source=decoder.Frames[0];source.Freeze();
                 string clip=Path.ChangeExtension(path,".clip");
                 image=File.Exists(clip)?(ImageSource)ClipSheet(source,clip):source;
-                if(imageOrder.Count==12)images.Remove(imageOrder.Dequeue());
+                if(imageOrder.Count==32)images.Remove(imageOrder.Dequeue());
                 imageOrder.Enqueue(path);images.Add(path,image);
                 return image;
             }
@@ -155,6 +157,7 @@ internal sealed class MascotMedia {
         }else{
             var sprite=idle as BitmapSource;
             if(sprite==null || sheet.PixelWidth<sprite.PixelWidth || sheet.PixelHeight<sprite.PixelHeight)return null;
+            if(sheet.PixelWidth==sprite.PixelWidth && sheet.PixelHeight==sprite.PixelHeight)return sheet;
             // Transparent sprites are cropped from the lower-right of the source sheet.
             var crop=new Int32Rect(sheet.PixelWidth-sprite.PixelWidth,sheet.PixelHeight-sprite.PixelHeight,
                 sprite.PixelWidth,sprite.PixelHeight);
@@ -177,6 +180,44 @@ internal sealed class MascotMedia {
         }
         lowImage=ReadVariantImage(currentSkinImageName,".low.png",idleImage);
     }
+    void EnsureDozeImageLoaded(){
+        if(dozeLoaded)return;
+        dozeLoaded=true;
+        if(selectedCustomKey!=null){dozeImage=null;return;}
+        if(ReferenceEquals(idleImage,defaultImage)){
+            if(!defaultDozeLoaded){
+                defaultDozeLoaded=true;
+                defaultDozeImage=ReadImage(Path.ChangeExtension(defaultImageName,".doze.png"));
+            }
+            dozeImage=defaultDozeImage;
+            return;
+        }
+        dozeImage=string.IsNullOrWhiteSpace(currentSkinImageName)?null:ReadImage(Path.ChangeExtension(currentSkinImageName,".doze.png"));
+    }
+    void EnsureBlinkImageLoaded(){
+        if(blinkLoaded)return;
+        blinkLoaded=true;
+        if(selectedCustomKey!=null){blinkImage=null;return;}
+        if(ReferenceEquals(idleImage,defaultImage)){
+            if(!defaultBlinkLoaded){
+                defaultBlinkLoaded=true;
+                defaultBlinkImage=ReadImage(Path.ChangeExtension(defaultImageName,".blink.png"));
+                if(defaultBlinkImage==null){EnsureDozeImageLoaded();defaultBlinkImage=dozeImage;}
+            }
+            blinkImage=defaultBlinkImage;
+            return;
+        }
+        blinkImage=string.IsNullOrWhiteSpace(currentSkinImageName)?null:ReadImage(Path.ChangeExtension(currentSkinImageName,".blink.png"));
+        if(blinkImage==null){EnsureDozeImageLoaded();blinkImage=dozeImage;}
+    }
+    internal bool HasDozeImage(){
+        EnsureDozeImageLoaded();
+        return dozeImage!=null;
+    }
+    internal bool HasBlinkImage(){
+        EnsureBlinkImageLoaded();
+        return blinkImage!=null;
+    }
     void UpdatePortraitSource(){
         if(isPressed){
             portrait.Source=pressedImage??idleImage;
@@ -185,6 +226,12 @@ internal sealed class MascotMedia {
         }else if(isLowWeekly){
             EnsureLowImageLoaded();
             portrait.Source=lowImage??idleImage;
+        }else if(isDozing){
+            EnsureDozeImageLoaded();
+            portrait.Source=dozeImage??idleImage;
+        }else if(isBlinking){
+            EnsureBlinkImageLoaded();
+            portrait.Source=blinkImage??idleImage;
         }else{
             portrait.Source=idleImage;
         }
@@ -205,6 +252,16 @@ internal sealed class MascotMedia {
         isLowWeekly=low;
         UpdatePortraitSource();
     }
+    internal void SetBlinking(bool blinking){
+        if(isBlinking==blinking)return;
+        isBlinking=blinking;
+        UpdatePortraitSource();
+    }
+    internal void SetDozing(bool dozing){
+        if(isDozing==dozing)return;
+        isDozing=dozing;
+        UpdatePortraitSource();
+    }
     Profile ProfileFor(string modelId){
         Profile profile=null;
         if(!string.IsNullOrWhiteSpace(modelId)){
@@ -214,8 +271,10 @@ internal sealed class MascotMedia {
                 if(last>0 && EffortSuffix.IsMatch(name.Substring(last+1)))
                     models.TryGetValue(name.Substring(0,last),out profile);
             }
-            if(profile==null && name.IndexOf("Claude",StringComparison.OrdinalIgnoreCase)>=0)
-                models.TryGetValue("Claude",out profile);
+            if(profile==null && name.IndexOf("claude",StringComparison.OrdinalIgnoreCase)>=0){
+                models.TryGetValue("Claude娘",out profile);
+                if(profile==null)models.TryGetValue("Claude",out profile);
+            }
         }
         return profile;
     }
@@ -263,6 +322,8 @@ internal sealed class MascotMedia {
                     idleImage=cIdle;
                     pressedImage=cPressed??cIdle;
                     lowImage=null;lowLoaded=true;
+                    dozeImage=null;dozeLoaded=true;
+                    blinkImage=null;blinkLoaded=true;
                     quoteExpressionSuffix=null;quoteExpressionImage=null;
                     currentSkinImageName=null;
                     selectedCustomKey=customSkin.Key;
@@ -282,6 +343,8 @@ internal sealed class MascotMedia {
                 currentSkinImageName=image==null?defaultImageName:skin.Image;
                 pressedImage=image==null?defaultPressedImage:ReadVariantImage(skin.Image,".pressed.png",image);
                 lowImage=null;lowLoaded=false;
+                dozeImage=null;dozeLoaded=false;
+                blinkImage=null;blinkLoaded=false;
                 quoteExpressionSuffix=null;quoteExpressionImage=null;
                 selectedPortrait=skin;
                 selectedCustomKey=null;

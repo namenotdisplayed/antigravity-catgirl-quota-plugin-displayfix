@@ -21,6 +21,8 @@ internal sealed class AlertSettings {
     internal bool ShowAllModels=false;
     internal bool MiniPeek=false;
     internal bool MultiSession=true;
+    internal bool SoftwareRender=false;
+    internal bool MicroAnim=true;
 
     internal static AlertSettings Load(string path){
         var settings=new AlertSettings();
@@ -39,6 +41,8 @@ internal sealed class AlertSettings {
                 else if(key.Equals("showAllModels",StringComparison.OrdinalIgnoreCase))settings.ShowAllModels=enabled;
                 else if(key.Equals("miniPeek",StringComparison.OrdinalIgnoreCase))settings.MiniPeek=enabled;
                 else if(key.Equals("multiSession",StringComparison.OrdinalIgnoreCase))settings.MultiSession=enabled;
+                else if(key.Equals("softwareRender",StringComparison.OrdinalIgnoreCase))settings.SoftwareRender=enabled;
+                else if(key.Equals("microAnim",StringComparison.OrdinalIgnoreCase))settings.MicroAnim=enabled;
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}
         return settings;
@@ -46,8 +50,8 @@ internal sealed class AlertSettings {
 
     internal void Save(string path){
         if(string.IsNullOrEmpty(path))return;
-        string content=string.Format("refillToast={0}\r\nweeklyResetAlert={1}\r\napprovalAlert={2}\r\nworkingPulse={3}\r\nshowAllModels={4}\r\nminiPeek={5}\r\nmultiSession={6}\r\n",
-            RefillToast?1:0,WeeklyResetAlert?1:0,ApprovalAlert?1:0,WorkingPulse?1:0,ShowAllModels?1:0,MiniPeek?1:0,MultiSession?1:0);
+        string content=string.Format("refillToast={0}\r\nweeklyResetAlert={1}\r\napprovalAlert={2}\r\nworkingPulse={3}\r\nshowAllModels={4}\r\nminiPeek={5}\r\nmultiSession={6}\r\nsoftwareRender={7}\r\nmicroAnim={8}\r\n",
+            RefillToast?1:0,WeeklyResetAlert?1:0,ApprovalAlert?1:0,WorkingPulse?1:0,ShowAllModels?1:0,MiniPeek?1:0,MultiSession?1:0,SoftwareRender?1:0,MicroAnim?1:0);
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try{
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -61,7 +65,8 @@ internal sealed class AlertSettings {
 
 internal static class DesktopAlert {
     internal const string AppId="AntigravityCatgirl.QuotaBuddy";
-    const string FallbackAppId="electron.app.Antigravity";
+    internal const string FallbackAppId="electron.app.Antigravity";
+    static readonly int OsBuild=Environment.OSVersion.Version.Build;
     static readonly object ChimeCacheLock=new object();
     static readonly object ChimePlayLock=new object();
     static readonly Dictionary<ChimeKind,byte[]> ChimeCache=new Dictionary<ChimeKind,byte[]>();
@@ -69,6 +74,52 @@ internal static class DesktopAlert {
     static readonly object ActiveToastsLock=new object();
     static readonly List<ToastNotification> ActiveToasts=new List<ToastNotification>();
     static string registeredIcon;
+
+    internal static string[] CandidateAppIds(int osBuild){
+        // Windows 10 (<22000) silently drops unpackaged toasts for custom HKCU AUMIDs without a
+        // Start Menu shortcut and does not throw; prefer Antigravity's installed AUMID first there.
+        return osBuild>0 && osBuild<22000
+            ?new[]{FallbackAppId,AppId}
+            :new[]{AppId,FallbackAppId};
+    }
+
+    internal static bool DispatchWithFallback(string[] appIds,Func<string,Action,bool> trySend,Action onFallback,bool asyncRetryOnThreadPool=false){
+        int fallbackFired=0;
+        Action fireFallback=()=>{
+            if(Interlocked.Exchange(ref fallbackFired,1)==0 && onFallback!=null){
+                try{onFallback();}catch(Exception){}
+            }
+        };
+        if(appIds==null || appIds.Length==0 || trySend==null){
+            fireFallback();
+            return false;
+        }
+        Func<int,bool> sendFrom=null;
+        sendFrom=index=>{
+            for(int i=index;i<appIds.Length;i++){
+                int nextIndex=i+1;
+                int failedOnce=0;
+                int state=0; // 0 = in-flight, 1 = accepted, -1 = failed-before-return
+                Action onAsyncFailed=()=>{
+                    if(Interlocked.Exchange(ref failedOnce,1)!=0)return;
+                    if(Interlocked.CompareExchange(ref state,-1,0)==0)return;
+                    Action next=()=>{
+                        if(nextIndex<appIds.Length)sendFrom(nextIndex);
+                        else fireFallback();
+                    };
+                    if(asyncRetryOnThreadPool)ThreadPool.QueueUserWorkItem(_=>next());
+                    else next();
+                };
+                bool accepted=false;
+                try{accepted=trySend(appIds[i],onAsyncFailed);}catch(Exception){}
+                if(!accepted)continue;
+                if(Interlocked.CompareExchange(ref state,1,0)==0)return true;
+            }
+            fireFallback();
+            return false;
+        };
+        return sendFrom(0);
+    }
 
     // Unit tests can install sinks so assertions verify alerts without popping real desktop toasts or audio.
     internal static Action<string,string,bool,string> TestToastSink { get; set; }
@@ -138,24 +189,24 @@ internal static class DesktopAlert {
             sink(title??"",body??"",silent,tag??"");
             return;
         }
-        ThreadPool.QueueUserWorkItem(_=>{
-            bool shown=ShowToast(title,body,iconPath,silent,tag,onActivated);
-            if(!shown && onFallback!=null){
-                try{onFallback();}catch(Exception){}
-            }
-        });
+        ThreadPool.QueueUserWorkItem(_=>ShowToastInternal(title,body,iconPath,silent,tag,onActivated,onFallback));
     }
 
     internal static bool ShowToast(string title,string body,string iconPath=null,bool silent=false,string tag=null,Action onActivated=null){
+        return ShowToastInternal(title,body,iconPath,silent,tag,onActivated,null);
+    }
+
+    static bool ShowToastInternal(string title,string body,string iconPath,bool silent,string tag,Action onActivated,Action onFallback){
         if(string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(body))return false;
         var sink=TestToastSink;
         if(sink!=null){
             sink(title??"",body??"",silent,tag??"");
             return true;
         }
-        EnsureRegistered(iconPath);
         string xml=BuildToastXml(title,body,iconPath,silent);
-        foreach(string appId in new[]{AppId,FallbackAppId}){
+        string[] appIds=CandidateAppIds(OsBuild);
+        return DispatchWithFallback(appIds,(appId,onAsyncFailed)=>{
+            if(string.Equals(appId,AppId,StringComparison.OrdinalIgnoreCase))EnsureRegistered(iconPath);
             ToastNotification addedToast=null;
             try{
                 var doc=new XmlDocument();
@@ -165,21 +216,26 @@ internal static class DesktopAlert {
                     toast.Tag=tag.Length<=16?tag:tag.Substring(0,16);
                     toast.Group="QuotaBuddy";
                 }
+                Action release=()=>{
+                    lock(ActiveToastsLock){ActiveToasts.Remove(toast);}
+                };
                 if(onActivated!=null){
-                    Action release=()=>{
-                        lock(ActiveToastsLock){ActiveToasts.Remove(toast);}
-                    };
                     toast.Activated+=(sender,args)=>{
                         release();
                         try{onActivated();}catch(Exception){}
                     };
-                    toast.Dismissed+=(sender,args)=>release();
-                    toast.Failed+=(sender,args)=>release();
-                    lock(ActiveToastsLock){
-                        if(ActiveToasts.Count>=8)ActiveToasts.RemoveAt(0);
-                        ActiveToasts.Add(toast);
-                        addedToast=toast;
-                    }
+                }else{
+                    toast.Activated+=(sender,args)=>release();
+                }
+                toast.Dismissed+=(sender,args)=>release();
+                toast.Failed+=(sender,args)=>{
+                    release();
+                    onAsyncFailed();
+                };
+                lock(ActiveToastsLock){
+                    if(ActiveToasts.Count>=8)ActiveToasts.RemoveAt(0);
+                    ActiveToasts.Add(toast);
+                    addedToast=toast;
                 }
                 ToastNotificationManager.CreateToastNotifier(appId).Show(toast);
                 return true;
@@ -187,9 +243,9 @@ internal static class DesktopAlert {
                 if(addedToast!=null){
                     lock(ActiveToastsLock){ActiveToasts.Remove(addedToast);}
                 }
+                return false;
             }
-        }
-        return false;
+        },onFallback,true);
     }
 
     internal static byte[] BuildChimeWav(ChimeKind kind){

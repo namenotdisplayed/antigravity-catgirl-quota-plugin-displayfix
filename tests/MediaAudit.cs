@@ -39,13 +39,15 @@ internal static class MediaAudit {
             var portrait=(Image)button.Content;
             var menu=button.ContextMenu.Items.OfType<MenuItem>().Single(m=>Equals(m.Header,"角色形象"));
             var choices=menu.Items.Cast<MenuItem>().ToArray();
-            var names=new[]{"跟随模型","Gemini","Hydrogen","Carbon","Argon"};
+            var names=new[]{"跟随模型","Gemini","Hydrogen","Carbon","Argon","Claude娘"};
             if(!choices.Select(c=>(string)c.Header).SequenceEqual(names))throw new Exception("Incorrect character menu");
-            var widths=new double[5];
+            var widths=new double[names.Length];
+            var sources=new ImageSource[names.Length];
             var media=(MascotMedia)typeof(Widget).GetField("media",flags).GetValue(widget);
             for(int i=1;i<names.Length;i++){
-                widget.SetSelectedModel(i==1?null:"Gemini 4 "+names[i]+" High");
+                widget.SetSelectedModel(i==1?null:(names[i]=="Claude娘"?"Claude Sonnet 4.5":"Gemini 4 "+names[i]+" High"));
                 widths[i]=portrait.Source.Width;
+                sources[i]=portrait.Source;
                 var idle=portrait.Source;
                 bool checkColors=names[i]=="Hydrogen" || names[i]=="Carbon";
                 if(checkColors)CheckPortraitColors(idle,names[i],false);
@@ -56,7 +58,7 @@ internal static class MediaAudit {
                 media.SetPressed(false);
                 if(portrait.Source!=idle)throw new Exception("Release must restore the exact idle image");
             }
-            if(widths.Skip(1).Distinct().Count()!=4)throw new Exception("Expected four distinct built-in sprites");
+            if(sources.Skip(1).Distinct().Count()!=names.Length-1)throw new Exception("Expected distinct built-in sprites");
             for(int i=1;i<names.Length;i++){
                 choices[i].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 var idle=portrait.Source;
@@ -72,15 +74,16 @@ internal static class MediaAudit {
                 if(portrait.Source.Width!=widths[i] || !choices[i].IsChecked || choices.Count(c=>c.IsChecked)!=1)
                     throw new Exception("Pinned "+names[i]+" must survive model changes");
             }
+            int lastIdx=names.Length-1;
             using(var restarted=new Widget(null,Quota.Read,preference)){
                 typeof(Widget).GetMethod("LoadAppearance",flags).Invoke(restarted,null);
                 var other=(Button)((Canvas)restarted.Child).Children[0];
-                if(((Image)other.Content).Source.Width!=widths[4])throw new Exception("Pinned skin lost on restart");
+                if(((Image)other.Content).Source.Width!=widths[lastIdx])throw new Exception("Pinned skin lost on restart");
             }
             File.SetLastWriteTimeUtc(preference,DateTime.UtcNow.AddDays(-2));
             var savedAt=File.GetLastWriteTimeUtc(preference);
-            choices[4].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            if(File.GetLastWriteTimeUtc(preference)!=savedAt || !choices[4].IsChecked)
+            choices[lastIdx].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            if(File.GetLastWriteTimeUtc(preference)!=savedAt || !choices[lastIdx].IsChecked)
                 throw new Exception("Re-selecting a saved skin must retain the checkmark without rewriting the file");
             choices[0].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             if(portrait.Source.Width!=widths[3] || !choices[0].IsChecked || File.ReadAllText(preference)!="auto")

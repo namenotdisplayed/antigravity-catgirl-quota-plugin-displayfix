@@ -23,8 +23,41 @@ internal static class Quota {
     static int cachedSession=-1,cachedPort,cachedServerPid;
     static string cachedAuth;
     static DateTime cachedAtUtc;
+    const uint ProcessQueryLimitedInformation=0x1000;
+    const int ErrorAccessDenied=5,ErrorInsufficientBuffer=122;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
     [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table,ref int size,bool sort,int family,int tableClass,uint reserved);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+
+    // QueryFullProcessImageNameW needs only PROCESS_QUERY_LIMITED_INFORMATION (no PROCESS_VM_READ
+    // or module enumeration), so it works reliably across x64/ARM64 emulation and restricted hosts.
+    internal static bool TryGetProcessPath(int pid,out string path,out bool accessDenied) {
+        path=null;accessDenied=false;
+        if(pid<=0)return false;
+        IntPtr handle=OpenProcess(ProcessQueryLimitedInformation,false,pid);
+        if(handle==IntPtr.Zero){
+            accessDenied=Marshal.GetLastWin32Error()==ErrorAccessDenied;
+            return false;
+        }
+        try{
+            for(int capacity=512;capacity<=32768;capacity*=2){
+                var buffer=new StringBuilder(capacity);
+                int size=buffer.Capacity;
+                if(QueryFullProcessImageName(handle,0,buffer,ref size)){
+                    if(size<=0)return false;
+                    path=buffer.ToString(0,size);
+                    return true;
+                }
+                int err=Marshal.GetLastWin32Error();
+                if(err==ErrorInsufficientBuffer)continue;
+                accessDenied=err==ErrorAccessDenied;
+                return false;
+            }
+            return false;
+        }finally{CloseHandle(handle);}
+    }
 
     // IPv4 TCP_TABLE_OWNER_PID_LISTENER rows are six DWORDs (MIB_TCPROW_OWNER_PID).
     static bool OwnsPort(int pid,int port) {
@@ -179,12 +212,21 @@ internal static class Quota {
             return text.ToString();
         }
     }
+    static bool IsTimeoutException(Exception e) {
+        for(var cur=e;cur!=null;cur=cur.InnerException){
+            var sock=cur as System.Net.Sockets.SocketException;
+            if(sock!=null && sock.SocketErrorCode==System.Net.Sockets.SocketError.TimedOut)return true;
+            var web=cur as WebException;
+            if(web!=null && (web.Status==WebExceptionStatus.Timeout || web.Status==WebExceptionStatus.RequestCanceled))return true;
+        }
+        return false;
+    }
     static string Request(int port,string localAuth,int timeout,Func<string,string> parse) {
         var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+port+Endpoint);
         req.Method="POST";req.Proxy=null;req.AllowAutoRedirect=false;req.KeepAlive=false;
         // Send the small JSON body immediately, including on the first request to a new daemon port.
         req.ServicePoint.Expect100Continue=false;
-        req.Timeout=timeout;req.ReadWriteTimeout=timeout;req.ContentType="application/json";
+        req.Timeout=timeout;req.ReadWriteTimeout=timeout+1000;req.ContentType="application/json";
         req.Headers["X-Codeium-Csrf-Token"]=localAuth;
         var body=Encoding.UTF8.GetBytes("{\"forceRefresh\":true}");req.ContentLength=body.Length;
         using(var deadline=new System.Threading.CancellationTokenSource(timeout))
@@ -196,10 +238,16 @@ internal static class Quota {
                 return parse(ReadBody(response));
             }
         }catch(WebException e){
+            bool bodyTimedOut=false;
             using(var response=e.Response as HttpWebResponse){
                 if(response!=null){
                     string error="";
-                    try{error=ReadBody(response);}catch(IOException){}catch(InvalidDataException){}
+                    try{error=ReadBody(response);}
+                    catch(IOException ioe){bodyTimedOut=IsTimeoutException(ioe);}
+                    catch(WebException we){bodyTimedOut=IsTimeoutException(we);}
+                    catch(ObjectDisposedException){bodyTimedOut=deadline.IsCancellationRequested;}
+                    catch(InvalidDataException){}
+                    if(bodyTimedOut || deadline.IsCancellationRequested){try{req.Abort();}catch(Exception){}}
                     if(error.IndexOf("not currently available in your location",StringComparison.OrdinalIgnoreCase)>=0)
                         return "当前账户所在地区暂不支持额度查询。";
                     if(response.StatusCode==HttpStatusCode.Forbidden || error.IndexOf("PERMISSION_DENIED",StringComparison.OrdinalIgnoreCase)>=0)
@@ -207,11 +255,11 @@ internal static class Quota {
                     if(response.StatusCode==HttpStatusCode.Unauthorized)return "当前会话尚未获得额度查询授权。";
                 }
             }
-            if(deadline.IsCancellationRequested || e.Status==WebExceptionStatus.Timeout || e.Status==WebExceptionStatus.RequestCanceled)
+            if(bodyTimedOut || deadline.IsCancellationRequested || e.Status==WebExceptionStatus.Timeout || e.Status==WebExceptionStatus.RequestCanceled)
                 return "额度查询超时。";
             return "后台额度服务暂时不可用。";
-        }catch(IOException){
-            if(deadline.IsCancellationRequested)return "额度查询超时。";
+        }catch(IOException ioe){
+            if(deadline.IsCancellationRequested || IsTimeoutException(ioe))return "额度查询超时。";
             return "后台额度服务暂时不可用。";
         }
     }
@@ -231,11 +279,14 @@ internal static class Quota {
         try{
             using(var host=Process.GetProcessById(pid)){
                 if(!host.ProcessName.Equals("Antigravity",StringComparison.OrdinalIgnoreCase))return "未找到反重力主窗口。";
-                string exe=host.MainModule.FileName;
-                if(string.IsNullOrEmpty(exe))return "未找到反重力主窗口。";
-                expected=Path.Combine(Path.GetDirectoryName(exe),@"resources\bin\language_server.exe");
                 session=host.SessionId;
             }
+            string exe;bool denied;
+            if(!TryGetProcessPath(pid,out exe,out denied))
+                return denied?"无法读取反重力进程信息。":"未找到反重力主窗口。";
+            string dir=string.IsNullOrEmpty(exe)?null:Path.GetDirectoryName(exe);
+            if(string.IsNullOrEmpty(dir))return "未找到反重力主窗口。";
+            expected=Path.Combine(dir,@"resources\bin\language_server.exe");
         }catch(ArgumentException){return "未找到反重力主窗口。";}
         catch(InvalidOperationException){return "未找到反重力主窗口。";}
         catch(System.ComponentModel.Win32Exception){return "无法读取反重力进程信息。";}
@@ -247,9 +298,11 @@ internal static class Quota {
         foreach(var host in Process.GetProcessesByName("Antigravity"))using(host){
             try{
                 if(host.SessionId!=session)continue;
-                string exe=host.MainModule.FileName;
-                if(string.IsNullOrEmpty(exe))continue;
-                string candidate=Path.Combine(Path.GetDirectoryName(exe),@"resources\bin\language_server.exe");
+                string exe;bool denied;
+                if(!TryGetProcessPath(host.Id,out exe,out denied) || string.IsNullOrEmpty(exe))continue;
+                string dir=Path.GetDirectoryName(exe);
+                if(string.IsNullOrEmpty(dir))continue;
+                string candidate=Path.Combine(dir,@"resources\bin\language_server.exe");
                 if(expected!=null && !string.Equals(expected,candidate,StringComparison.OrdinalIgnoreCase)){
                     error="检测到多个反重力实例，无法确认当前账户。";return false;
                 }
@@ -266,7 +319,9 @@ internal static class Quota {
         var liveServers=new HashSet<int>();
         foreach(var p in Process.GetProcessesByName("language_server"))using(p){
             try{
-                if(p.SessionId==session && string.Equals(p.MainModule.FileName,expected,StringComparison.OrdinalIgnoreCase))
+                string exe;bool denied;
+                if(p.SessionId==session && TryGetProcessPath(p.Id,out exe,out denied) &&
+                    string.Equals(exe,expected,StringComparison.OrdinalIgnoreCase))
                     liveServers.Add(p.Id);
             }catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}catch(UnauthorizedAccessException){}
         }
@@ -367,7 +422,7 @@ internal static class Quota {
             var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+port+GetConversationEndpoint);
             req.Method="POST";req.Proxy=null;req.AllowAutoRedirect=false;req.KeepAlive=false;
             req.ServicePoint.Expect100Continue=false;
-            req.Timeout=timeout;req.ReadWriteTimeout=timeout;req.ContentType="application/json";
+            req.Timeout=timeout;req.ReadWriteTimeout=timeout+1000;req.ContentType="application/json";
             req.Headers["Connect-Protocol-Version"]="1";
             req.Headers["x-antigravity-csrf-token"]=auth;
             var body=Encoding.UTF8.GetBytes("{\"conversationId\":\""+conversationId.ToString("D")+"\"}");

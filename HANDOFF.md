@@ -1,6 +1,6 @@
 # 反重力猫猫插件维护交接报告
 
-**Antigravity Catgirl Quota Plugin** 面向 Windows x64 版 Antigravity 桌面应用。本报告对应 `v0.8.0`。仓库根目录就是插件根目录，Git 中随源码提交可执行文件，Agent 可以直接通过仓库 HTTPS 地址安装。
+**Antigravity Catgirl Quota Plugin** 面向 Windows x64 版 Antigravity 桌面应用。本报告对应 `v0.8.3`。仓库根目录就是插件根目录，Git 中随源码提交可执行文件，Agent 可以直接通过仓库 HTTPS 地址安装。
 
 ## 接手时先核对版本和标识
 
@@ -15,7 +15,7 @@
 
 | 现象 | 先看这里 |
 | --- | --- |
-| 猫猫消失、遮住托盘菜单、长时运行后点不了、卡顿、拖动错位、迷你探头异常或切边翻转异常 | `Widget.cs` 负责查找宿主、挂载 Windows 子窗口、Z-Order/禁用/唤醒自愈、自适应 UIA 轮询、立绘 `BitmapCache`、8 FPS 对齐呼吸动画、二维竖轴纸片翻转（`FlipPortrait`）、底边猫耳迷你探头（`UpdateMiniPeekVisual`、`miniTargetY`、`workingBadgeOffset`、`miniQuotaPill`）与非宿主 PID 缓存；`EdgeDock.cs` 负责吸附、左右朝向与 `layout.txt` 状态恢复。思考气泡由 `Widget.BuildVectorBubble` 纯矢量绘制，左侧气泡由 `EdgeDock.PlaceBubble` 选位，`Widget.FaceBubble` 调整外框方向和文字位置。 |
+| 猫猫消失、遮住托盘菜单、长时运行后点不了、卡顿、拖动错位、迷你探头异常或切边翻转异常 | `Widget.cs` 负责查找宿主、创建 Owned 顶层透明层（`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，通过 `GW_OWNER` 绑定宿主以规避 Win11 24H2/26H2 跨进程 `WS_CHILD` 隐身）、`SetWinEventHook` 实时跟随与宿主销毁清理、`SWP_NOOWNERZORDER` 安全 Z-Order 与 `WS_EX_TOPMOST` 双向同步、`DWMWA_CLOAKED` 虚拟桌面感知、`WM_DPICHANGED` 跨屏即时重排、`WM_MOUSEACTIVATE` 非焦点激活宿主防抢焦、自适应 UIA 轮询、立绘 `BitmapCache`、8 FPS 对齐呼吸动画、二维竖轴纸片翻转（`FlipPortrait`）、底边猫耳迷你探头（`UpdateMiniPeekVisual`、`miniTargetY`、`workingBadgeOffset`、`miniQuotaPill`）与非宿主 PID 缓存；`EdgeDock.cs` 负责吸附、左右朝向与 `layout.txt` 状态恢复。思考气泡由 `Widget.BuildVectorBubble` 纯矢量绘制，左侧气泡由 `EdgeDock.PlaceBubble` 选位，`Widget.FaceBubble` 调整外框方向和文字位置。 |
 | 切换模型后没有换装、挤眼/傻化图不匹配或自定义 PNG 皮肤异常 | `ModelSelectorEvents.cs` 监听模型选择器（不带 `CacheRequest` 避免全树 COM 属性风暴），`ApprovalPrompt.cs` 读取辅助功能控件，`MascotMedia.cs` 根据 `assets/mascots.json` 选择内置人物、按压图（`.pressed.png`）与低周额傻化图（`.low.png`，周额度 `<15%` 懒加载触发，按压仍优先显示 `> <`），并统一调度 `custom:<id>` 自定义皮肤；`CustomSkins.cs` 负责 `%LOCALAPPDATA%\QuotaBuddy\skins\` 扫描、20 MB / 64M 像素头校验保护、`<= 512px` 规范缩放、同画布联合 Alpha 包围盒裁切（`LoadPairAligned`）及 `96px` 轻量菜单缩略图。先检查是否固定了某个角色。`MediaAudit.cs` 核对内置表情的肩膀、衣服和背景透明度。 |
 | 多会话并发计数、审批聚合切窗或设置中心异常 | `TurnUsage.CountActiveTurns()` 统计当前活跃运行会话数；`MultiSession.cs` 负责同会话 Antigravity 顶层窗口枚举、标题精简、最多 4 个后台可见窗口的审批探测与窗口句柄激活；`BalanceCard.BuildSessionBoard` 渲染可点击切窗的聚合气泡。`SettingsWindow.cs` 继承 `EditorWindow`（支持 `RefreshTitleBarTheme` 同步 DWM 深浅标题栏），收敛外观/停靠、皮肤导入、提醒开关与音效/语录入口。 |
 | 余额显示异常、单轮消耗重复弹窗、误报并行、取消任务卡住工作态或账本趋势异常 | `Quota.cs` 通过存活 `language_server` 验证本机服务并按 `showAllModels` 解析分组额度，同时提供 `QueryConversationInfo` 查询 `GetConversation` RPC 获取运行态与 `parentConversationId`/`rootConversationId`；`BalanceCard.cs` 绘制配额卡片（多模型自动启用胶囊页签）、无边框双色进度环消耗卡及黑体椭圆自适应语录排版。`TurnUsage.cs` 处理 `PreInvocation` 和 `Stop`（仅在 `fullyIdle` 或 `USER_CANCELED` 取消时结算，通过载荷 / RPC / `transcript.jsonl` 三层识别隔离派生子 Agent 并给父 `.turn` 心跳续命，按 `ServerPid`、活跃窗与服务端运行态自愈清理残留），并在结算后通过 `BalanceChanged` 触发 `Widget.InvalidateSettledBalance` 同步刷新余额与已打开的账本。`UsageHistory.cs` 负责 JSONL 账本读写、64 KB transcript 尾窗模型归因及 384 KB 水位自压缩；`UsageWindow.cs` 负责今日／近 7 天／全部 KPI、近 7 天趋势图（默认每周额度，可切五小时）、模型排行与每轮明细。 |
@@ -30,7 +30,7 @@
 - `tests/CompanionAudit.cs` 覆盖 Toast XML 转义与代理项过滤、48kHz 提示音生成、`AlertSettings` 持久化、`RefillMonitor` 跨重启回满与退避防循环、MCP 工具参数与 Emoji 截断校验、`.say` 中继、双色环布局及 `Widget` 联动与宿主销毁清理。
 - 两个动作选择同一文件时共享一份本地 WAV，加载/保存时自动清理孤立 GUID WAV、保留无关文件并在配置读锁异常时保护既有音频。对应用例在 `tests/SoundAudit.cs`。
 - 清理轮次状态时只处理符合命名规则的过期文件，并验证 Antigravity 2.x 钩子解析、单轮唯一结算通知、回退残留防误报并行、`ServerPid` 隔离与已关闭 `.turn` 不误续命。相关用例在 `tests/TurnAudit.cs`。
-- `tests/QuoteAudit.cs` 覆盖语录编辑、判定窗口和自动收起；`tests/MediaAudit.cs` 和 `tests/Regression.cs` 覆盖表情、`XHigh` 挡位、音效顺序、二维纸片翻转（`TestPaperFlip`）、气泡、子窗口以及 MCP 握手。
+- `tests/QuoteAudit.cs` 覆盖语录编辑、判定窗口和自动收起；`tests/MediaAudit.cs`、`tests/BackgroundHostAudit.cs` 和 `tests/Regression.cs` 覆盖表情、`XHigh` 挡位、音效顺序、二维纸片翻转（`TestPaperFlip`）、气泡、Owned `WS_POPUP` 透明层、`SetWinEventHook` 实时跟随、弹窗防误唤醒、前景覆盖与置顶升降级同步、宿主销毁释放以及 MCP 握手。
 - 宿主升级后的高风险兼容点是本地额度接口、模型和审批控件的辅助功能名称、钩子负载和会话路径。测试使用模拟数据，实际账户扣减与真人听感需在桌面应用复核。
 
 ## 构建、试装与发布

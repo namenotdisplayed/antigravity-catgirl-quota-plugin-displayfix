@@ -7,6 +7,7 @@
     "Gemini 4 Carbon": { "image": "carbon.png" },
     "Argon": { "image": "argon.png" },
     "Gemini 4 Argon": { "image": "argon.png" },
-    "Claude": { "image": "claude.png" }
+    "Claude": { "image": "claude.png" },
+    "Claude娘": { "image": "claude.png" }
   }
 }
