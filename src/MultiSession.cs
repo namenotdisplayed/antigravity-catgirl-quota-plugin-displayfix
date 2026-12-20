@@ -26,11 +26,12 @@ internal static class MultiSession {
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr w,int command);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr w);
 
+    static readonly string[] TitleSuffixes=new[]{" — Google Antigravity"," - Google Antigravity"," — Antigravity"," - Antigravity"};
+
     internal static string ShortTitle(string raw){
         if(string.IsNullOrWhiteSpace(raw))return "Antigravity 窗口";
         string s=raw.Trim();
-        string[] suffixes=new[]{" — Google Antigravity"," - Google Antigravity"," — Antigravity"," - Antigravity"};
-        foreach(string suf in suffixes){
+        foreach(string suf in TitleSuffixes){
             if(s.EndsWith(suf,StringComparison.OrdinalIgnoreCase) && s.Length>suf.Length){
                 s=s.Substring(0,s.Length-suf.Length).Trim();
                 break;
@@ -39,7 +40,11 @@ internal static class MultiSession {
         if(s.StartsWith("Google Antigravity — ",StringComparison.OrdinalIgnoreCase))s=s.Substring(21).Trim();
         else if(s.StartsWith("Google Antigravity - ",StringComparison.OrdinalIgnoreCase))s=s.Substring(21).Trim();
         if(s.Length==0)return "Antigravity 窗口";
-        return s.Length>22?s.Substring(0,21)+"…":s;
+        if(s.Length>22){
+            int cut=char.IsHighSurrogate(s[20])?20:21;
+            return s.Substring(0,cut)+"…";
+        }
+        return s;
     }
 
     internal static List<WindowEntry> EnumerateAntigravityWindows(IntPtr currentHost){
@@ -47,12 +52,14 @@ internal static class MultiSession {
         var pidCache=new Dictionary<int,bool>();
         int mySession=-1;
         try{using(var self=Process.GetCurrentProcess())mySession=self.SessionId;}catch(Exception){}
+        var cls=new StringBuilder(64);
+        var title=new StringBuilder(256);
 
         EnumWindows((hwnd,lp)=>{
             if(hwnd==IntPtr.Zero || !IsWindowVisible(hwnd))return true;
             int pid;
             if(GetWindowThreadProcessId(hwnd,out pid)==0 || pid==0)return true;
-            var cls=new StringBuilder(64);
+            cls.Length=0;
             GetClassName(hwnd,cls,cls.Capacity);
             if(!Widget.IsMainSurface(cls.ToString(),GetWindowLong(hwnd,-16),GetWindowLong(hwnd,-20),
                 GetWindow(hwnd,4)!=IntPtr.Zero,false))return true;
@@ -68,7 +75,7 @@ internal static class MultiSession {
                 pidCache[pid]=isAg;
             }
             if(!isAg)return true;
-            var title=new StringBuilder(256);
+            title.Length=0;
             GetWindowText(hwnd,title,title.Capacity);
             list.Add(new WindowEntry{
                 Handle=hwnd,

@@ -263,9 +263,13 @@ internal static class LedgerAudit {
         string pref=Path.Combine(dir,"appearance.txt");
         string history=Path.Combine(dir,"history.jsonl");
         try{
-            var now=DateTimeOffset.UtcNow;
+            // Keep both fixture timestamps strictly inside today's local date even right after 00:00.
+            var localNow=DateTimeOffset.Now;
+            var dayStart=new DateTimeOffset(localNow.Date,localNow.Offset);
+            var t1=dayStart.AddSeconds(Math.Min(Math.Max(10,(int)localNow.TimeOfDay.TotalSeconds),86390)).ToUniversalTime();
+            var t2=t1.AddSeconds(-5);
             UsageHistory.Append(history,new UsageHistory.Entry{
-                TimestampUtc=now.ToString("o",CultureInfo.InvariantCulture),
+                TimestampUtc=t1.ToString("o",CultureInfo.InvariantCulture),
                 SessionId="800cf4a9",Model="Gemini 4 Neon XHigh",Status="ok",
                 Deltas=new List<UsageHistory.BucketDelta>{
                     new UsageHistory.BucketDelta{Id="gemini-5h",Group="Gemini Models",Label="五小时额度",PeriodCode=0,Percent=true,Used=3.12m,Remaining=72.19m},
@@ -273,7 +277,7 @@ internal static class LedgerAudit {
                 }
             });
             UsageHistory.Append(history,new UsageHistory.Entry{
-                TimestampUtc=now.AddMinutes(-5).ToString("o",CultureInfo.InvariantCulture),
+                TimestampUtc=t2.ToString("o",CultureInfo.InvariantCulture),
                 SessionId="99887766",Model="Weekly Only Model",Status="ok",
                 Deltas=new List<UsageHistory.BucketDelta>{
                     new UsageHistory.BucketDelta{Id="gemini-5h",Group="Gemini Models",Label="五小时额度",PeriodCode=0,Percent=true,Used=0m,Remaining=100m},
@@ -285,7 +289,7 @@ internal static class LedgerAudit {
                 var type=typeof(Widget);
                 ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
                 var menu=(ContextMenu)type.GetField("sizeMenu",Private).GetValue(widget);
-                Check(menu.Items.OfType<Separator>().Count()==2,"menu preserves exactly two section dividers");
+                Check(menu.Items.OfType<Separator>().Count()==3,"menu preserves section dividers");
 
                 var allModelsItem=menu.Items.OfType<MenuItem>().Single(m=>Equals(m.Header,"显示全部模型额度"));
                 Check(allModelsItem.IsCheckable && !allModelsItem.IsChecked,"showAllModels menu item defaults unchecked");
@@ -325,7 +329,7 @@ internal static class LedgerAudit {
                 // Verify 3P-only spend never formats "-0%" for Gemini, and InvalidateSettledBalance live-reloads UsageWindow.
                 UsageHistory.Clear(history);
                 UsageHistory.Append(history,new UsageHistory.Entry{
-                    TimestampUtc=now.ToString("o",CultureInfo.InvariantCulture),
+                    TimestampUtc=t1.ToString("o",CultureInfo.InvariantCulture),
                     SessionId="3p000001",Model="Claude Opus 5.5",Status="ok",
                     Deltas=new List<UsageHistory.BucketDelta>{
                         new UsageHistory.BucketDelta{Id="3p-5h",Group="Claude and GPT models",Label="Claude/GPT 五小时",PeriodCode=0,Percent=true,Used=4m,Remaining=96m}

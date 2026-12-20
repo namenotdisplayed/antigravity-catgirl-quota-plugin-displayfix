@@ -31,6 +31,7 @@ internal sealed class GestureOutput : IDisposable {
     static extern uint Mci(string command,StringBuilder result,int capacity,IntPtr callback);
     static readonly uint HeaderSize=(uint)Marshal.SizeOf(typeof(Header));
     readonly Dictionary<string,byte[]> clips=new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
+    readonly Queue<string> clipOrder=new Queue<string>();
     readonly Queue<KeyValuePair<IntPtr,GCHandle>> queued=new Queue<KeyValuePair<IntPtr,GCHandle>>();
     readonly AutoResetEvent completed=new AutoResetEvent(false);
     IntPtr device;
@@ -38,7 +39,8 @@ internal sealed class GestureOutput : IDisposable {
     internal void Prepare(){
         if(device!=IntPtr.Zero)return;
         var pcm=new Format{tag=1,channels=2,rate=48000,bytesPerSecond=192000,align=4,bits=16};
-        waveOutOpen(out device,UInt32.MaxValue,ref pcm,completed.SafeWaitHandle.DangerousGetHandle(),IntPtr.Zero,0x50000); // CALLBACK_EVENT
+        if(waveOutOpen(out device,UInt32.MaxValue,ref pcm,completed.SafeWaitHandle.DangerousGetHandle(),IntPtr.Zero,0x50000)!=0) // CALLBACK_EVENT
+            device=IntPtr.Zero;
     }
     // Media Foundation may add metadata chunks ahead of the PCM samples.
     byte[] ReadClip(string path){
@@ -60,8 +62,13 @@ internal sealed class GestureOutput : IDisposable {
             if(type==0x61746164 && pcm && length>0 && length%4==0){
                 var samples=new byte[length];
                 Buffer.BlockCopy(bytes,offset,samples,0,length);
-                if(clips.Count>=12)clips.Clear();
-                clips[path]=samples;return samples;
+                if(clips.Count>=12 && clipOrder.Count>0){
+                    string oldest=clipOrder.Dequeue();
+                    clips.Remove(oldest);
+                }
+                clips[path]=samples;
+                clipOrder.Enqueue(path);
+                return samples;
             }
             offset+=length+(length&1);
         }
@@ -80,8 +87,14 @@ internal sealed class GestureOutput : IDisposable {
         if(queued.Count>0){waveOutReset(device);Reap();}
     }
     internal bool Play(string path,Func<bool> cancelled){
+        if(string.IsNullOrWhiteSpace(path))return false;
         byte[] bytes=null;
-        try{bytes=ReadClip(path);}catch(IOException){}catch(UnauthorizedAccessException){}
+        try{bytes=ReadClip(path);}
+        catch(IOException){}
+        catch(UnauthorizedAccessException){}
+        catch(ArgumentException){}
+        catch(NotSupportedException){}
+        catch(System.Security.SecurityException){}
         Reap();
         if(bytes!=null){
             Prepare();
@@ -115,10 +128,15 @@ internal sealed class GestureOutput : IDisposable {
         }finally{Mci("close "+alias,null,0,IntPtr.Zero);}
     }
     public void Dispose(){
+        bool canDisposeEvent=true;
         if(device!=IntPtr.Zero){
-            waveOutReset(device);Reap();waveOutClose(device);device=IntPtr.Zero;
+            waveOutReset(device);Reap();
+            uint closeResult=waveOutClose(device);
+            if(closeResult==0)device=IntPtr.Zero;
+            else canDisposeEvent=false; // Driver may still hold the callback event handle.
         }
         clips.Clear();
-        completed.Dispose();
+        clipOrder.Clear();
+        if(canDisposeEvent)completed.Dispose();
     }
 }

@@ -13,6 +13,10 @@ internal sealed class SettingsHost {
     internal Action CommitZoom;
     internal Func<bool> IsLeftDock;
     internal Action<bool> SetLeftDock;
+    internal Func<string> GetDockEdge;
+    internal Action<string> SetDockEdge;
+    internal Func<bool> IsCrawlerMode;
+    internal Action<bool> SetCrawlerMode;
     internal Func<string> GetPinnedSkin;
     internal Action<string> SelectSkin;
     internal Func<List<CustomSkinInfo>> GetCustomSkins;
@@ -37,7 +41,7 @@ internal sealed class SettingsWindow : EditorWindow {
     readonly List<UIElement> panes=new List<UIElement>();
     readonly Slider zoomSlider;
     readonly TextBlock zoomLabel;
-    readonly Button btnLeft,btnRight;
+    readonly Button btnLeft,btnRight,btnTop,btnBottom,btnGoodGirlForm,btnCrawlerForm;
     readonly CheckBox chkMiniPeek,chkSoftwareRender,chkShowAll,chkRefill,chkWeeklyReset,chkApproval,chkWorking,chkMicroAnim,chkMultiSession;
     readonly StackPanel skinListPanel=new StackPanel();
     readonly TextBlock skinStatus=new TextBlock{FontSize=12,Margin=new Thickness(0,6,0,0),TextWrapping=TextWrapping.Wrap};
@@ -63,7 +67,7 @@ internal sealed class SettingsWindow : EditorWindow {
             header.SetResourceReference(Border.BorderBrushProperty,"MenuSeparator");
         }
         var headerDock=new DockPanel{LastChildFill=true};
-        var versionTag=new TextBlock{Text="v0.8.3 · 修改实时生效",FontSize=12,VerticalAlignment=VerticalAlignment.Center};
+        var versionTag=new TextBlock{Text="v0.8.5 · 修改实时生效",FontSize=12,VerticalAlignment=VerticalAlignment.Center};
         if(!SystemParameters.HighContrast)versionTag.SetResourceReference(TextBlock.ForegroundProperty,"MenuMuted");
         DockPanel.SetDock(versionTag,Dock.Right);
         headerDock.Children.Add(versionTag);
@@ -125,12 +129,17 @@ internal sealed class SettingsWindow : EditorWindow {
         zoomCtrl.Children.Add(zoomSlider);zoomCtrl.Children.Add(zoomLabel);
         paneGeneral.Children.Add(MakeSettingRow("猫猫缩放比例","实时调整尺寸并记忆到本机布局",zoomCtrl));
 
-        btnLeft=MakeActionButton("左侧停靠",false,()=>SetDockSide(true));
-        btnRight=MakeActionButton("右侧停靠",false,()=>SetDockSide(false));
-        btnRight.Margin=new Thickness(6,0,0,0);
+        btnLeft=MakeActionButton("左侧",false,()=>SetDockEdge("Left"));
+        btnRight=MakeActionButton("右侧",false,()=>SetDockEdge("Right"));
+        btnTop=MakeActionButton("顶边",false,()=>SetDockEdge("Top"));
+        btnBottom=MakeActionButton("底边",false,()=>SetDockEdge("Bottom"));
+        foreach(var db in new[]{btnLeft,btnRight,btnTop,btnBottom})db.Padding=new Thickness(9,5,9,5);
+        btnRight.Margin=new Thickness(4,0,0,0);
+        btnTop.Margin=new Thickness(4,0,0,0);
+        btnBottom.Margin=new Thickness(4,0,0,0);
         var dockCtrl=new StackPanel{Orientation=Orientation.Horizontal};
-        dockCtrl.Children.Add(btnLeft);dockCtrl.Children.Add(btnRight);
-        paneGeneral.Children.Add(MakeSettingRow("窗口停靠边缘","切换左右边缘时触发 280ms 二维纸片翻转",dockCtrl));
+        dockCtrl.Children.Add(btnLeft);dockCtrl.Children.Add(btnRight);dockCtrl.Children.Add(btnTop);dockCtrl.Children.Add(btnBottom);
+        paneGeneral.Children.Add(MakeSettingRow("窗口停靠边缘","支持上下左右四边停靠；区形态可附着在任意一边爬行",dockCtrl));
 
         chkMiniPeek=MakeCheckBox("开启边缘迷你探头模式（底边猫耳）",()=>PushAlerts());
         paneGeneral.Children.Add(MakeCheckCard(chkMiniPeek,"空闲时猫猫顺着窗口底边缩回只露猫耳与微型配额环，绝不挡代码；鼠标移入或收到消息时丝滑展开。"));
@@ -150,6 +159,12 @@ internal sealed class SettingsWindow : EditorWindow {
 
         // Pane 1: Skins & Zero-Clip Import
         var paneSkins=new StackPanel();
+        btnGoodGirlForm=MakeActionButton("好女孩",false,()=>SetFormMode(false));
+        btnCrawlerForm=MakeActionButton("区形态",false,()=>SetFormMode(true));
+        btnCrawlerForm.Margin=new Thickness(6,0,0,0);
+        var formCtrl=new StackPanel{Orientation=Orientation.Horizontal};
+        formCtrl.Children.Add(btnGoodGirlForm);formCtrl.Children.Add(btnCrawlerForm);
+        paneSkins.Children.Add(MakeSettingRow("当前形态","区形态显示 Gemini 本体区形态与梵醺儿（四边附着巡逻）；好女孩显示原猫猫",formCtrl));
         var skinActions=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,0,10)};
         var importBtn=MakeActionButton("＋ 导入 PNG 皮肤…",true,ImportPngSkin);
         var folderBtn=MakeActionButton("打开皮肤目录",false,()=>{if(host.OpenSkinsFolder!=null)host.OpenSkinsFolder();});
@@ -299,16 +314,33 @@ internal sealed class SettingsWindow : EditorWindow {
         if(activeTab==1)RebuildSkinList();
     }
 
-    void SetDockSide(bool left){
-        if(host.SetLeftDock!=null)host.SetLeftDock(left);
+    void SetFormMode(bool crawler){
+        if(host.SetCrawlerMode!=null)host.SetCrawlerMode(crawler);
+        UpdateFormButtons();
+        RebuildSkinList();
+    }
+
+    void UpdateFormButtons(){
+        bool crawler=host.IsCrawlerMode!=null && host.IsCrawlerMode();
+        if(!SystemParameters.HighContrast){
+            btnGoodGirlForm.SetResourceReference(StyleProperty,!crawler?"QuoteAdd":"QuoteButton");
+            btnCrawlerForm.SetResourceReference(StyleProperty,crawler?"QuoteAdd":"QuoteButton");
+        }
+    }
+
+    void SetDockEdge(string edge){
+        if(host.SetDockEdge!=null)host.SetDockEdge(edge);
+        else if(host.SetLeftDock!=null)host.SetLeftDock(string.Equals(edge,"Left",StringComparison.OrdinalIgnoreCase));
         UpdateDockButtons();
     }
 
     void UpdateDockButtons(){
-        bool isLeft=host.IsLeftDock!=null && host.IsLeftDock();
+        string edge=host.GetDockEdge!=null?host.GetDockEdge():((host.IsLeftDock!=null && host.IsLeftDock())?"Left":"Right");
         if(!SystemParameters.HighContrast){
-            btnLeft.SetResourceReference(StyleProperty,isLeft?"QuoteAdd":"QuoteButton");
-            btnRight.SetResourceReference(StyleProperty,!isLeft?"QuoteAdd":"QuoteButton");
+            btnLeft.SetResourceReference(StyleProperty,string.Equals(edge,"Left",StringComparison.OrdinalIgnoreCase)?"QuoteAdd":"QuoteButton");
+            btnRight.SetResourceReference(StyleProperty,string.Equals(edge,"Right",StringComparison.OrdinalIgnoreCase)?"QuoteAdd":"QuoteButton");
+            btnTop.SetResourceReference(StyleProperty,string.Equals(edge,"Top",StringComparison.OrdinalIgnoreCase)?"QuoteAdd":"QuoteButton");
+            btnBottom.SetResourceReference(StyleProperty,string.Equals(edge,"Bottom",StringComparison.OrdinalIgnoreCase)?"QuoteAdd":"QuoteButton");
         }
     }
 
@@ -335,6 +367,7 @@ internal sealed class SettingsWindow : EditorWindow {
             zoomSlider.Value=Math.Min(200,Math.Max(50,z));
             zoomLabel.Text=string.Format("{0:0}%",zoomSlider.Value);
             UpdateDockButtons();
+            UpdateFormButtons();
             var a=host.GetAlerts!=null?(host.GetAlerts()??new AlertSettings()):new AlertSettings();
             chkMiniPeek.IsChecked=a.MiniPeek;
             chkSoftwareRender.IsChecked=a.SoftwareRender;
@@ -351,15 +384,26 @@ internal sealed class SettingsWindow : EditorWindow {
 
     void RebuildSkinList(){
         skinListPanel.Children.Clear();
+        UpdateFormButtons();
+        bool crawler=host.IsCrawlerMode!=null && host.IsCrawlerMode();
         string pinned=host.GetPinnedSkin!=null?host.GetPinnedSkin():null;
-        AddSkinRow(null,"跟随当前对话模型","内置 · 自动切换 Gemini / Hydrogen / Carbon / Argon / Claude娘",pinned==null,false,null);
-        foreach(string name in new[]{"Gemini","Hydrogen","Carbon","Argon","Claude娘"}){
-            AddSkinRow(name,name,"内置官方立绘",string.Equals(pinned,name,StringComparison.OrdinalIgnoreCase),false,null);
+        if(crawler){
+            AddSkinRow(null,"跟随当前对话模型","区形态 · 统一显示 Gemini 本体区形态（12 FPS 四边附着巡逻）",pinned==null,false,null);
+            AddSkinRow("Gemini","Gemini（区形态）","内置区形态 · 12 FPS 手绘抖动四边附着巡逻",string.Equals(pinned,"Gemini",StringComparison.OrdinalIgnoreCase),false,null);
+        }else{
+            AddSkinRow(null,"跟随当前对话模型","好女孩 · 自动切换 Gemini / Hydrogen / Carbon / Argon / Claude娘",pinned==null,false,null);
+            foreach(string name in new[]{"Gemini","Hydrogen","Carbon","Argon","Claude娘"}){
+                AddSkinRow(name,name,"内置官方立绘",string.Equals(pinned,name,StringComparison.OrdinalIgnoreCase),false,null);
+            }
         }
         var customs=host.GetCustomSkins!=null?host.GetCustomSkins():new List<CustomSkinInfo>();
         foreach(var c in customs){
-            string sub=c.PressedPath!=null?"自定义皮肤包 · 含按压表情（自动 Alpha 裁切）":"自定义 PNG · 自动 Alpha 裁切";
-            AddSkinRow(c.Key,c.Name,sub,string.Equals(pinned,c.Key,StringComparison.OrdinalIgnoreCase),true,c.Id);
+            if(crawler?!c.Patrol:c.Patrol)continue;
+            string sub=c.Patrol
+                ?(c.IsBundled?"随包动态巡逻皮肤（第三方素材 · 不适用 MIT）· 四边附着与整圈巡逻":"动态巡逻皮肤包 · 四边附着与整圈巡逻（点击刹停查余额）")
+                :(c.IsAnimated?"动态精灵表皮肤包":
+                (c.PressedPath!=null?"自定义皮肤包 · 含按压表情（自动 Alpha 裁切）":"自定义 PNG · 自动 Alpha 裁切"));
+            AddSkinRow(c.Key,c.Name,sub,string.Equals(pinned,c.Key,StringComparison.OrdinalIgnoreCase),!c.IsBundled,c.Id);
         }
     }
 

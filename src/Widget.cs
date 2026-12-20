@@ -57,9 +57,17 @@ internal sealed class Widget : Decorator, IDisposable {
     readonly GestureAudio audio=new GestureAudio();
     readonly PointerSounds pointerSounds;
     readonly ContextMenu sizeMenu=new ContextMenu();
+    readonly MenuItem formMenu=new MenuItem{Header="切换形态"};
+    readonly MenuItem goodGirlFormItem=new MenuItem{Header="好女孩",IsCheckable=true,IsChecked=true};
+    readonly MenuItem crawlerFormItem=new MenuItem{Header="！？区区？！",IsCheckable=true,IsChecked=false};
     readonly MenuItem appearanceMenu=new MenuItem{Header="角色形象"};
     readonly MenuItem miniPeekItem=new MenuItem{Header="边缘迷你探头",IsCheckable=true,IsChecked=false};
     readonly MenuItem showAllModelsItem=new MenuItem{Header="显示全部模型额度",IsCheckable=true,IsChecked=false};
+    readonly MenuItem patrolPauseItem=new MenuItem{Header="暂停巡逻",IsCheckable=true,IsChecked=false};
+    readonly MenuItem patrolSpeedMenu=new MenuItem{Header="巡逻速度",Visibility=Visibility.Collapsed};
+    readonly MenuItem patrolEdgeMenu=new MenuItem{Header="附着边缘",Visibility=Visibility.Collapsed};
+    readonly MenuItem patrolLoopItem=new MenuItem{Header="绕窗口整圈爬行",IsCheckable=true,IsChecked=false};
+    readonly MenuItem showAnimMenu=new MenuItem{Header="表演动画",Visibility=Visibility.Collapsed};
     readonly string appearancePath,layoutPath,alertsPath,refillPath,historyPath,logoPath,skinsDir,assetsDir;
     readonly BitmapSource defaultSheet;
     AlertSettings alerts=new AlertSettings();
@@ -71,22 +79,26 @@ internal sealed class Widget : Decorator, IDisposable {
     UsageWindow usageWindow;
     SettingsWindow settingsWindow;
     TimeSpan quoteDeadline;
-    bool quoteBubble,loadingLayout;
+    bool quoteBubble,loadingLayout,updatingZoomFromSettings;
     string pinnedName,currentModel,savedAppearance,savedLayout,preferredQuotaGroup,quoteRawText;
     List<Quota.Group> latestQuotaGroups;
     List<RefillEvent> pendingWeeklyReset;
     DateTime pendingWeeklyResetUntil;
-    readonly Dictionary<string,BitmapSource> builtInIconCache=new Dictionary<string,BitmapSource>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,ImageSource> builtInIconCache=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,ImageSource> customIconCache=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
     readonly Slider zoomSlider=new Slider{
         Minimum=50,Maximum=200,Value=100,Width=105,TickFrequency=5,SmallChange=5,LargeChange=10,
         IsSnapToTickEnabled=true,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center
     };
+    MenuItem zoomMenuItem;
     readonly ScaleTransform dpiCompScale=new ScaleTransform(1,1);
     readonly ScaleTransform portraitFacing=new ScaleTransform(1,1);
     readonly ScaleTransform pressScale=new ScaleTransform(1,1);
     readonly ScaleTransform breathScale=new ScaleTransform(1,1);
     readonly RotateTransform twitchRotate=new RotateTransform(0);
     readonly TranslateTransform portraitPeek=new TranslateTransform(0,0);
+    readonly RotateTransform patrolEdgeRotate=new RotateTransform(0);
+    readonly TranslateTransform patrolEdgeShift=new TranslateTransform(0,0);
     readonly ScaleTransform bubbleScale=new ScaleTransform(1,1);
     readonly ScaleTransform workingBadgeScale=new ScaleTransform(1,1);
     readonly TranslateTransform workingBadgeOffset=new TranslateTransform(0,0);
@@ -98,7 +110,10 @@ internal sealed class Widget : Decorator, IDisposable {
     readonly DispatcherTimer blinkEndTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(130)};
     readonly Random microRng=new Random();
     internal static readonly TimeSpan DozeIdleTimeout=TimeSpan.FromMinutes(5);
-    TimeSpan lastActivityAt,nextBlinkAt,nextTwitchAt;
+    TimeSpan lastActivityAt,nextBlinkAt,nextTwitchAt,patrolResumeAt,lastPatrolElapsed,spriteAnimOriginElapsed;
+    int patrolDir=-1;
+    bool patrolPaused,patrolRenderHooked;
+    double patrolSpeedMultiplier=1.0;
     bool dozingVisual,zzzAnimActive;
     readonly Border workingBadge;
     readonly TextBlock workingCountText;
@@ -148,7 +163,9 @@ internal sealed class Widget : Decorator, IDisposable {
     HwndSource surface;
     IntPtr host;
     int hostPid;
-    bool leader,expanded,retry,shown,closedForSession;
+    volatile bool leader,closedForSession;
+    bool expanded,retry,shown;
+    bool disposed;
     Task<Quota.Balance> inFlight;
     IntPtr queryHost;
     readonly Stopwatch queryAge=new Stopwatch();
@@ -159,7 +176,9 @@ internal sealed class Widget : Decorator, IDisposable {
     double placedHostScale;
     Matrix placedSurfaceScale;
     Point placedAt;
-    double placedZoom,placedBoundsWidth,placedMascotLocalX,placedMascotLocalY,placedMascotWidth;
+    double placedZoom,placedShowScale,placedShowAspect,placedShowInset,placedBoundsWidth,placedBoundsHeight,placedMascotLocalX,placedMascotLocalY,placedMascotWidth,placedMascotHeight,placedBubbleHeight,placedPatrolAngle;
+    string placedEdgeName;
+    bool placedDragging,placedBubbleAbove;
     int generation;
     bool approvalPending,checkingApproval,approvalNotified;
     bool approvalBubble,usageBubble,balanceBubble;
@@ -290,6 +309,7 @@ internal sealed class Widget : Decorator, IDisposable {
         bubble.Children.Add(new Viewbox{Child=bubbleArt,Stretch=Stretch.Uniform});
         portrait=ArtPart(sheet,assets,"character");
         portrait.VerticalAlignment=VerticalAlignment.Bottom;
+        portrait.HorizontalAlignment=HorizontalAlignment.Center;
         media=new MascotMedia(assets,portrait);
         customSounds=new CustomSounds(dataDir==null?null:Path.Combine(dataDir,"sounds"));
         pointerSounds=new PointerSounds(media,audio.Enqueue,customSounds);
@@ -300,6 +320,8 @@ internal sealed class Widget : Decorator, IDisposable {
         transforms.Children.Add(breathScale);
         transforms.Children.Add(twitchRotate);
         transforms.Children.Add(portraitPeek);
+        transforms.Children.Add(patrolEdgeRotate);
+        transforms.Children.Add(patrolEdgeShift);
         portrait.RenderTransform=transforms;
         portrait.CacheMode=new BitmapCache(2.0);
         zzzOverlay=BuildZzzOverlay(out zzzLetters,out zzzShifts);
@@ -331,10 +353,27 @@ internal sealed class Widget : Decorator, IDisposable {
             Width=130,Height=128,VerticalAlignment=VerticalAlignment.Bottom,Focusable=false,
             Cursor=System.Windows.Input.Cursors.Hand,HorizontalAlignment=HorizontalAlignment.Right};
         var template=new ControlTemplate(typeof(Button));
-        template.VisualTree=new FrameworkElementFactory(typeof(ContentPresenter));button.Template=template;
+        var hitRoot=new FrameworkElementFactory(typeof(Border));
+        hitRoot.SetValue(Border.BackgroundProperty,Brushes.Transparent);
+        hitRoot.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
+        template.VisualTree=hitRoot;
+        button.Template=template;
         System.Windows.Automation.AutomationProperties.SetName(button,"点击查询套餐余额");
-        zoomSlider.ValueChanged+=(s,e)=>{if(shown)Place(false);};
+        zoomSlider.ValueChanged+=(s,e)=>{
+            if(shown)Place(false);
+            if(!updatingZoomFromSettings)SyncSettingsWindow();
+        };
+        zoomSlider.PreviewMouseLeftButtonUp+=(s,e)=>SaveLayout();
+        zoomSlider.KeyUp+=(s,e)=>SaveLayout();
         RebuildAppearanceMenu();
+        goodGirlFormItem.Click+=(s,e)=>SwitchForm(false);
+        crawlerFormItem.Click+=(s,e)=>SwitchForm(true);
+        formMenu.Items.Add(goodGirlFormItem);
+        formMenu.Items.Add(crawlerFormItem);
+        sizeMenu.Items.Add(formMenu);
+        sizeMenu.Items.Add(new Separator());
+        zoomMenuItem=CreateZoomMenuItem();
+        sizeMenu.Items.Add(zoomMenuItem);
         var openUsage=new MenuItem{Header="用量账本与趋势"};
         openUsage.Click+=(s,e)=>OpenUsageWindow();
         sizeMenu.Items.Add(openUsage);
@@ -349,6 +388,54 @@ internal sealed class Widget : Decorator, IDisposable {
         showAllModelsItem.Click+=(s,e)=>ApplyShowAllModels(showAllModelsItem.IsChecked);
         sizeMenu.Items.Add(showAllModelsItem);
         sizeMenu.Items.Add(appearanceMenu);
+        Action syncPatrolSpeedChecks=()=>{
+            patrolPauseItem.IsChecked=patrolPaused;
+            foreach(var entry in patrolSpeedMenu.Items){
+                var mi=entry as MenuItem;
+                if(mi==null || ReferenceEquals(mi,patrolPauseItem))continue;
+                mi.IsChecked=!patrolPaused && mi.Tag is double && Math.Abs((double)mi.Tag-patrolSpeedMultiplier)<0.01;
+            }
+        };
+        patrolPauseItem.Click+=(s,e)=>{
+            patrolPaused=!patrolPaused;
+            lastPatrolElapsed=lifetime.Elapsed;
+            syncPatrolSpeedChecks();
+        };
+        patrolSpeedMenu.Items.Add(patrolPauseItem);
+        patrolSpeedMenu.Items.Add(new Separator());
+        foreach(var sp in new[]{Tuple.Create("慢",0.6),Tuple.Create("中",1.0),Tuple.Create("快",1.6)}){
+            var speedVal=sp.Item2;
+            var spItem=new MenuItem{Header=sp.Item1,Tag=speedVal,IsCheckable=true,IsChecked=Math.Abs(speedVal-1.0)<0.01};
+            spItem.Click+=(s,e)=>{
+                patrolPaused=false;
+                patrolSpeedMultiplier=speedVal;
+                lastPatrolElapsed=lifetime.Elapsed;
+                syncPatrolSpeedChecks();
+            };
+            patrolSpeedMenu.Items.Add(spItem);
+        }
+        sizeMenu.Items.Add(patrolSpeedMenu);
+        patrolLoopItem.Click+=(s,e)=>{
+            alerts.PatrolLoop=!alerts.PatrolLoop;
+            alerts.Save(alertsPath);
+            if(alerts.PatrolLoop && patrolPaused){
+                patrolPaused=false;
+                lastPatrolElapsed=lifetime.Elapsed;
+                syncPatrolSpeedChecks();
+            }
+            SyncPatrolEdgeChecks();
+            SyncSettingsWindow();
+        };
+        patrolEdgeMenu.Items.Add(patrolLoopItem);
+        patrolEdgeMenu.Items.Add(new Separator());
+        foreach(var ed in new[]{Tuple.Create("底边","Bottom"),Tuple.Create("顶边","Top"),Tuple.Create("左边","Left"),Tuple.Create("右边","Right")}){
+            var edgeName=ed.Item2;
+            var edItem=new MenuItem{Header=ed.Item1,Tag=edgeName,IsCheckable=true,IsChecked=string.Equals(dock.EdgeName,edgeName,StringComparison.OrdinalIgnoreCase)};
+            edItem.Click+=(s,e)=>SetDockEdge(edgeName);
+            patrolEdgeMenu.Items.Add(edItem);
+        }
+        sizeMenu.Items.Add(patrolEdgeMenu);
+        sizeMenu.Items.Add(showAnimMenu);
         sizeMenu.Items.Add(new Separator());
         var openSettings=new MenuItem{Header="设置中心…"};
         openSettings.Click+=(s,e)=>OpenSettingsWindow();
@@ -411,12 +498,16 @@ internal sealed class Widget : Decorator, IDisposable {
         if(e.Reason==Microsoft.Win32.SessionSwitchReason.SessionUnlock)reattachNeeded=true;
     }
     void CancelPressState(){
+        bool wasPressed=pressed,wasDragging=dragging;
         media.SetPressed(false);
         pointerSounds.Cancel();
-        if(pressed)AnimatePortrait(null);
+        if(!wasPressed && !wasDragging)return;
+        AnimatePortrait(null);
         pressed=false;dragging=false;
+        SyncPatrolWallTransform(button.Width,button.Height);
         UpdateBreathingVisual();
         UpdateMiniPeekVisual(true);
+        if(wasDragging && shown && surface!=null && !surface.IsDisposed){placedZoom=0;Place(false);}
     }
     static bool IsPrimaryButtonDown(){
         int vk=GetSystemMetrics(23)!=0?0x02:0x01; // SM_SWAPBUTTON: VK_RBUTTON vs VK_LBUTTON
@@ -426,26 +517,42 @@ internal sealed class Widget : Decorator, IDisposable {
         int cloaked;
         return DwmGetWindowAttribute(window,14,out cloaked,sizeof(int))==0 && cloaked!=0;
     }
+    static readonly Func<IntPtr,IntPtr> GetPrevWindow=w=>GetWindow(w,3);
+    static readonly Func<IntPtr,bool> CheckWindowVisible=IsWindowVisible;
+    static readonly Func<IntPtr,bool> CheckWindowTopmost=w=>(GetWindowLong(w,-20)&0x00000008)!=0;
+    static readonly Func<IntPtr,bool> CheckWindowCloaked=IsCloaked;
+    internal static IntPtr SelectInsertAfter(IntPtr hostWindow,IntPtr overlayWindow,bool hostTopmost,
+        Func<IntPtr,IntPtr> getPrev,Func<IntPtr,bool> isVisible,Func<IntPtr,bool> isTopmost,Func<IntPtr,bool> isCloaked,
+        out bool alreadyPlaced){
+        IntPtr firstVisibleAbove=IntPtr.Zero;
+        int steps=0;
+        for(IntPtr prev=getPrev(hostWindow);prev!=IntPtr.Zero && prev!=hostWindow && steps<1024;prev=getPrev(prev),steps++){
+            if(prev==overlayWindow){
+                alreadyPlaced=firstVisibleAbove==IntPtr.Zero;
+                return alreadyPlaced?IntPtr.Zero:firstVisibleAbove;
+            }
+            if(!isVisible(prev))continue;
+            // Win32 places all WS_EX_TOPMOST windows strictly above non-topmost windows; once a
+            // non-topmost scan reaches a topmost window we have exited the host's Z-band.
+            if(!hostTopmost && isTopmost(prev))break;
+            // Skip DWM-cloaked windows (other virtual desktops, suspended UWP/Shell hosts) so they
+            // never cause false Z-order churn or cross-band SetWindowPos placement.
+            if(firstVisibleAbove==IntPtr.Zero && !isCloaked(prev))firstVisibleAbove=prev;
+        }
+        alreadyPlaced=false;
+        if(firstVisibleAbove!=IntPtr.Zero)return firstVisibleAbove;
+        return hostTopmost?new IntPtr(-1):IntPtr.Zero; // HWND_TOPMOST : HWND_TOP
+    }
     static IntPtr InsertAfterForHost(IntPtr hostWindow,IntPtr overlayWindow,out bool alreadyPlaced){
-        bool hostTopmost=(GetWindowLong(hostWindow,-20)&0x00000008)!=0; // WS_EX_TOPMOST
-        bool overlayTopmost=(GetWindowLong(overlayWindow,-20)&0x00000008)!=0;
+        bool hostTopmost=CheckWindowTopmost(hostWindow);
+        bool overlayTopmost=CheckWindowTopmost(overlayWindow);
         if(overlayTopmost!=hostTopmost){
             // Win32 only toggles WS_EX_TOPMOST when passed the HWND_TOPMOST (-1) / HWND_NOTOPMOST (-2) sentinel.
             // SWP_NOOWNERZORDER (0x0200) guarantees we never disturb the host window's own Z-order.
             SetWindowPos(overlayWindow,hostTopmost?new IntPtr(-1):new IntPtr(-2),0,0,0,0,0x0213);
         }
-        IntPtr firstVisibleAbove=IntPtr.Zero;
-        int steps=0;
-        for(IntPtr prev=GetWindow(hostWindow,3);prev!=IntPtr.Zero && steps<128;prev=GetWindow(prev,3),steps++){
-            if(prev==overlayWindow){
-                alreadyPlaced=firstVisibleAbove==IntPtr.Zero;
-                return alreadyPlaced?IntPtr.Zero:firstVisibleAbove;
-            }
-            if(firstVisibleAbove==IntPtr.Zero && IsWindowVisible(prev))firstVisibleAbove=prev;
-        }
-        alreadyPlaced=false;
-        if(firstVisibleAbove!=IntPtr.Zero)return firstVisibleAbove;
-        return hostTopmost?new IntPtr(-1):IntPtr.Zero; // HWND_TOPMOST : HWND_TOP
+        return SelectInsertAfter(hostWindow,overlayWindow,hostTopmost,
+            GetPrevWindow,CheckWindowVisible,CheckWindowTopmost,CheckWindowCloaked,out alreadyPlaced);
     }
     void HookHostEvents(IntPtr target){
         UnhookHostEvents();
@@ -495,6 +602,20 @@ internal sealed class Widget : Decorator, IDisposable {
         if(frontPid==0 || frontPid!=targetPid)SetForegroundWindow(host);
     }
     IntPtr OverlayWndProc(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled) {
+        if(msg==0x0084 && placedShowInset>0.001 && surface!=null && !surface.IsDisposed){ // WM_NCHITTEST
+            // Pass hover/clicks straight through overflowing artwork outside the inner hitbox/bubble.
+            int sx=(short)(lParam.ToInt64()&0xFFFF);
+            int sy=(short)((lParam.ToInt64()>>16)&0xFFFF);
+            var pt=new POINT{X=sx,Y=sy};
+            if(ScreenToClient(hwnd,ref pt)){
+                var m=surface.CompositionTarget!=null?surface.CompositionTarget.TransformFromDevice:Matrix.Identity;
+                var dip=m.Transform(new Point(pt.X,pt.Y));
+                if(InputHitTest(dip)==null){
+                    handled=true;
+                    return new IntPtr(-1); // HTTRANSPARENT
+                }
+            }
+        }
         if(msg==0x0021){ // WM_MOUSEACTIVATE
             // Activate an unfocused host immediately during genuine mouse input (left or right click),
             // while returning MA_NOACTIVATE so this WS_POPUP overlay never steals focus from Antigravity.
@@ -615,11 +736,16 @@ internal sealed class Widget : Decorator, IDisposable {
         return rtb;
     }
 
-    UIElement BuildCachedAppearanceIcon(string name){
-        string key=name??"__auto__";
-        BitmapSource bmp;
+    UIElement BuildCachedAppearanceIcon(string name,bool crawler){
+        string key=(crawler?"crawler:":"good:")+(name??"__auto__");
+        ImageSource bmp;
         if(!builtInIconCache.TryGetValue(key,out bmp)){
-            bmp=BuildAppearanceIconBitmap(assetsDir,defaultSheet,name);
+            if(crawler && name!=null){
+                string file=name=="Gemini"?"character-sheet.crawler.png":(name.ToLowerInvariant()+".crawler.png");
+                string path=Path.Combine(assetsDir,file);
+                if(File.Exists(path))bmp=CustomSkins.BuildThumbnailFromPath(path,3);
+            }
+            if(bmp==null)bmp=BuildAppearanceIconBitmap(assetsDir,defaultSheet,name);
             builtInIconCache[key]=bmp;
         }
         var icon=new Image{Source=bmp,Width=18,Height=18,Stretch=Stretch.Uniform};
@@ -648,25 +774,63 @@ internal sealed class Widget : Decorator, IDisposable {
         if(modelChanged && latestQuotaGroups!=null)media.SetLowWeekly(IsWeeklyQuotaLow(latestQuotaGroups));
         if(shown && !pressed && portrait!=null && !ReferenceEquals(before,portrait.Source))ReboundPortrait();
     }
+    void SyncFormMenuChecks(){
+        goodGirlFormItem.IsChecked=!alerts.CrawlerMode;
+        crawlerFormItem.IsChecked=alerts.CrawlerMode;
+    }
+    internal void SwitchForm(bool crawler){
+        bool changed=alerts.CrawlerMode!=crawler;
+        alerts.CrawlerMode=crawler;
+        SyncFormMenuChecks();
+        media.SetCrawlerMode(crawler);
+        if(!changed){
+            SyncSettingsWindow();
+            return;
+        }
+        alerts.Save(alertsPath);
+        string nextPinned=pinnedName;
+        if(crawler){
+            bool isCrawlerCompatible=nextPinned==null ||
+                string.Equals(nextPinned,"Gemini",StringComparison.OrdinalIgnoreCase) ||
+                media.IsPatrolCustomSkin(nextPinned);
+            if(!isCrawlerCompatible)nextPinned=null;
+        }else{
+            if(media.IsPatrolCustomSkin(nextPinned))nextPinned=null;
+        }
+        RebuildAppearanceMenu();
+        ChooseAppearance(nextPinned);
+    }
     void RebuildAppearanceMenu(){
         appearanceMenu.Items.Clear();
         Style itemStyle=sizeMenu.Resources.Contains("WidgetItem")?(Style)sizeMenu.Resources["WidgetItem"]:null;
         Style sepStyle=sizeMenu.Resources.Contains("WidgetSeparator")?(Style)sizeMenu.Resources["WidgetSeparator"]:null;
-        foreach(string name in new string[]{null,"Gemini","Hydrogen","Carbon","Argon","Claude娘"}){
+        bool crawler=alerts.CrawlerMode;
+        string[] builtIns=crawler
+            ?new string[]{null,"Gemini"}
+            :new string[]{null,"Gemini","Hydrogen","Carbon","Argon","Claude娘"};
+        foreach(string name in builtIns){
             var item=new MenuItem{Header=name??"跟随模型",Tag=name,IsCheckable=true,IsChecked=Equals(pinnedName,name),
-                Icon=BuildCachedAppearanceIcon(name)};
+                Icon=BuildCachedAppearanceIcon(name,crawler)};
             if(itemStyle!=null)item.Style=itemStyle;
             item.Click+=(s,e)=>ChooseAppearance(name);
             appearanceMenu.Items.Add(item);
         }
-        var customs=media.CustomSkinList;
-        if(customs.Count>0){
+        var filteredCustoms=new List<CustomSkinInfo>();
+        foreach(var skin in media.CustomSkinList){
+            if(crawler?skin.Patrol:!skin.Patrol)filteredCustoms.Add(skin);
+        }
+        if(filteredCustoms.Count>0){
             var sep=new Separator();
             if(sepStyle!=null)sep.Style=sepStyle;
             appearanceMenu.Items.Add(sep);
-            foreach(var skin in customs){
+            foreach(var skin in filteredCustoms){
                 string key=skin.Key;
-                var thumb=CustomSkins.BuildThumbnailFromPath(skin.IdlePath);
+                string cacheKey=(skin.IdlePath??"")+"|"+skin.IdleFrames;
+                ImageSource thumb;
+                if(!customIconCache.TryGetValue(cacheKey,out thumb)){
+                    thumb=CustomSkins.BuildThumbnailFromPath(skin.IdlePath,skin.IdleFrames);
+                    if(thumb!=null)customIconCache[cacheKey]=thumb;
+                }
                 var icon=thumb==null?null:new Image{Source=thumb,Width=18,Height=18,Stretch=Stretch.Uniform};
                 var item=new MenuItem{Header=skin.Name,Tag=key,IsCheckable=true,IsChecked=Equals(pinnedName,key),Icon=icon};
                 if(itemStyle!=null)item.Style=itemStyle;
@@ -675,33 +839,125 @@ internal sealed class Widget : Decorator, IDisposable {
             }
         }
     }
+    void RebuildShowMenu(){
+        showAnimMenu.Items.Clear();
+        var shows=media.ActiveSkinShows;
+        if(shows==null || shows.Count==0){
+            showAnimMenu.Visibility=Visibility.Collapsed;
+            return;
+        }
+        Style itemStyle=sizeMenu.Resources.Contains("WidgetItem")?(Style)sizeMenu.Resources["WidgetItem"]:null;
+        Style sepStyle=sizeMenu.Resources.Contains("WidgetSeparator")?(Style)sizeMenu.Resources["WidgetSeparator"]:null;
+        var offItem=new MenuItem{Header="关闭（恢复正常）",Tag=null,IsCheckable=true,IsChecked=media.ActiveShowId==null};
+        if(itemStyle!=null)offItem.Style=itemStyle;
+        offItem.Click+=(s,e)=>ChooseShowAnimation(null);
+        showAnimMenu.Items.Add(offItem);
+        var sep=new Separator();
+        if(sepStyle!=null)sep.Style=sepStyle;
+        showAnimMenu.Items.Add(sep);
+        foreach(var show in shows){
+            string sid=show.Id;
+            var item=new MenuItem{Header=show.Name,Tag=sid,IsCheckable=true,
+                IsChecked=string.Equals(media.ActiveShowId,sid,StringComparison.OrdinalIgnoreCase)};
+            if(itemStyle!=null)item.Style=itemStyle;
+            item.Click+=(s,e)=>ChooseShowAnimation(string.Equals(media.ActiveShowId,sid,StringComparison.OrdinalIgnoreCase)?null:sid);
+            showAnimMenu.Items.Add(item);
+        }
+        showAnimMenu.Visibility=Visibility.Visible;
+    }
+    internal void ChooseShowAnimation(string showId){
+        media.SetActiveShow(showId);
+        spriteAnimOriginElapsed=lifetime.Elapsed;
+        foreach(var entry in showAnimMenu.Items){
+            var item=entry as MenuItem;
+            if(item!=null)item.IsChecked=string.Equals(item.Tag as string,media.ActiveShowId,StringComparison.OrdinalIgnoreCase);
+        }
+        UpdateBreathingVisual();
+        SyncPatrolWallTransform(button.Width,button.Height);
+        SyncPatrolTimersAndMenu();
+        if(shown){placedZoom=0;Place(true);}
+    }
     void ApplyAppearance(string name){
         pinnedName=name;
+        bool needFormSync=false;
+        if(media.IsPatrolCustomSkin(name) && !alerts.CrawlerMode){
+            alerts.CrawlerMode=true;
+            needFormSync=true;
+        }else if(alerts.CrawlerMode && (
+            string.Equals(name,"Hydrogen",StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name,"Carbon",StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name,"Argon",StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name,"Claude娘",StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(name) && name.StartsWith(CustomSkinInfo.IdPrefix,StringComparison.OrdinalIgnoreCase) && !media.IsPatrolCustomSkin(name)))){
+            alerts.CrawlerMode=false;
+            needFormSync=true;
+        }
+        if(needFormSync){
+            media.SetCrawlerMode(alerts.CrawlerMode);
+            SyncFormMenuChecks();
+            alerts.Save(alertsPath);
+            RebuildAppearanceMenu();
+        }
         StopBlink();
+        bool wasPatrol=media.IsPatrolSkin;
+        double prevShowScale=media.ActiveShowScale;
+        double prevShowAspect=media.ActiveShowAspect;
+        double prevShowInset=media.ActiveShowHitboxInset;
         foreach(var entry in appearanceMenu.Items){
             var item=entry as MenuItem;
             if(item!=null)item.IsChecked=Equals(item.Tag,name);
         }
         media.Select(currentModel,pinnedName);
+        bool showLayoutChanged=Math.Abs(prevShowScale-media.ActiveShowScale)>0.001 ||
+            Math.Abs(prevShowAspect-media.ActiveShowAspect)>0.001 ||
+            Math.Abs(prevShowInset-media.ActiveShowHitboxInset)>0.001;
+        if(media.IsPatrolSkin){
+            StopMicroAnimations();
+            if(!wasPatrol){
+                patrolDir=dock.Fraction<=0.05?1:-1;
+                patrolResumeAt=lifetime.Elapsed+TimeSpan.FromMilliseconds(250);
+            }
+            SetPortraitFacing(PatrolFacingScale());
+            SyncPatrolWallTransform(button.Width,button.Height);
+            SyncPatrolEdgeChecks();
+            if(shown)Place(true);
+        }else if(wasPatrol || showLayoutChanged){
+            SyncPatrolWallTransform(button.Width,button.Height);
+            SetPortraitFacing(dock.IsLeft?-1:1);
+            if(shown)Place(true);
+        }
+        RebuildShowMenu();
+        SyncPatrolTimersAndMenu();
+        UpdateMiniPeekVisual(false);
         SyncSettingsWindow();
     }
     void LoadAppearance(){
+        customIconCache.Clear();
         media.ReloadCustomSkins(skinsDir);
-        RebuildAppearanceMenu();
-        string name=null;
+        string stored=null;
         savedAppearance=null;
         try{
             if(appearancePath!=null){
-                string stored=File.ReadAllText(appearancePath).Trim();
-                foreach(var entry in appearanceMenu.Items){
-                    var item=entry as MenuItem;
-                    if(item!=null && string.Equals(item.Tag as string,stored,StringComparison.OrdinalIgnoreCase))name=item.Tag as string;
-                }
+                stored=File.ReadAllText(appearancePath).Trim();
                 savedAppearance=stored;
             }
         }catch(FileNotFoundException){savedAppearance="auto";}
         catch(DirectoryNotFoundException){savedAppearance="auto";}
         catch(IOException){}catch(UnauthorizedAccessException){}
+        if(media.IsPatrolCustomSkin(stored) && !alerts.CrawlerMode){
+            alerts.CrawlerMode=true;
+            media.SetCrawlerMode(true);
+            SyncFormMenuChecks();
+            alerts.Save(alertsPath);
+        }
+        RebuildAppearanceMenu();
+        string name=null;
+        if(!string.IsNullOrWhiteSpace(stored)){
+            foreach(var entry in appearanceMenu.Items){
+                var item=entry as MenuItem;
+                if(item!=null && string.Equals(item.Tag as string,stored,StringComparison.OrdinalIgnoreCase))name=item.Tag as string;
+            }
+        }
         ApplyAppearance(name);
     }
     void ChooseAppearance(string name){
@@ -751,7 +1007,9 @@ internal sealed class Widget : Decorator, IDisposable {
                     }
                 }
                 if(edgeName!=null && hasFraction && dock.Restore(edgeName,fraction)){
-                    SetPortraitFacing(dock.IsLeft?-1:1);
+                    SetPortraitFacing(media.IsPatrolSkin?PatrolFacingScale():(dock.IsLeft?-1:1));
+                    SyncPatrolWallTransform(button.Width,button.Height);
+                    SyncPatrolEdgeChecks();
                     placedZoom=0;
                 }
             }
@@ -842,6 +1100,7 @@ internal sealed class Widget : Decorator, IDisposable {
         expanded=false;retry=false;generation++;
         message.Text=String.Empty;
         bubble.Visibility=Visibility.Collapsed;
+        if(media.IsPatrolSkin)patrolResumeAt=lifetime.Elapsed+TimeSpan.FromMilliseconds(450);
         UpdateMiniPeekVisual(true);
     }
     void ClickMascot(){
@@ -914,24 +1173,63 @@ internal sealed class Widget : Decorator, IDisposable {
         if(balanceBubble)LoadBalance();
         else if(shown)ReadBalance();
     }
-    void SetDockEdgeFromSettings(bool left){
-        if(dock.IsLeft==left)return;
-        dock.Restore(left?"Left":"Right",dock.Fraction);
+    internal void SetDockEdge(string edgeName){
+        string targetEdge=string.IsNullOrWhiteSpace(edgeName)?"Right":edgeName.Trim();
+        if(!targetEdge.Equals("Left",StringComparison.OrdinalIgnoreCase) &&
+           !targetEdge.Equals("Right",StringComparison.OrdinalIgnoreCase) &&
+           !targetEdge.Equals("Top",StringComparison.OrdinalIgnoreCase) &&
+           !targetEdge.Equals("Bottom",StringComparison.OrdinalIgnoreCase))return;
+        if(media.IsPatrolSkin){
+            if(alerts.PatrolLoop){
+                alerts.PatrolLoop=false;
+                alerts.Save(alertsPath);
+            }
+            double nextFrac=string.Equals(dock.EdgeName,targetEdge,StringComparison.OrdinalIgnoreCase)?dock.Fraction:0.5;
+            dock.Restore(targetEdge,nextFrac);
+            patrolDir=dock.Fraction<=0.05?1:-1;
+            placedZoom=0;
+            SetPortraitFacing(PatrolFacingScale());
+            SyncPatrolWallTransform(button.Width,button.Height);
+            SyncPatrolEdgeChecks();
+            patrolResumeAt=lifetime.Elapsed+TimeSpan.FromMilliseconds(250);
+            if(shown && surface!=null && !surface.IsDisposed)Place(true);
+            SyncSettingsWindow();
+            SaveLayout();
+            return;
+        }
+        bool wasLeft=dock.IsLeft;
+        if(string.Equals(dock.EdgeName,targetEdge,StringComparison.OrdinalIgnoreCase))return;
+        dock.Restore(targetEdge,dock.Fraction);
         placedZoom=0;
         double target=dock.IsLeft?-1:1;
-        if(shown)FlipPortrait(target);else SetPortraitFacing(target);
+        if(shown && wasLeft!=dock.IsLeft)FlipPortrait(target);else SetPortraitFacing(target);
+        SyncPatrolWallTransform(button.Width,button.Height);
+        SyncPatrolEdgeChecks();
         if(shown && surface!=null && !surface.IsDisposed)Place(true);
+        SyncSettingsWindow();
+        UpdateMiniPeekVisual(false);
         SaveLayout();
+    }
+    void SetDockEdgeFromSettings(bool left){
+        SetDockEdge(left?"Left":"Right");
     }
     void OpenSettingsWindow(){
         sizeMenu.IsOpen=false;quoteDeadline=TimeSpan.Zero;
         if(settingsWindow!=null){settingsWindow.RefreshTitleBarTheme(RefreshMenuTheme());settingsWindow.SyncFromHost();settingsWindow.WindowState=WindowState.Normal;settingsWindow.Activate();return;}
         var cb=new SettingsHost{
             GetZoom=()=>zoomSlider.Value,
-            SetZoom=v=>{zoomSlider.Value=Math.Min(200,Math.Max(50,v));},
+            SetZoom=v=>{
+                updatingZoomFromSettings=true;
+                try{zoomSlider.Value=Math.Min(200,Math.Max(50,v));}
+                finally{updatingZoomFromSettings=false;}
+            },
             CommitZoom=SaveLayout,
             IsLeftDock=()=>dock.IsLeft,
             SetLeftDock=SetDockEdgeFromSettings,
+            GetDockEdge=()=>dock.EdgeName,
+            SetDockEdge=SetDockEdge,
+            IsCrawlerMode=()=>alerts.CrawlerMode,
+            SetCrawlerMode=SwitchForm,
             GetPinnedSkin=()=>pinnedName,
             SelectSkin=ChooseAppearance,
             GetCustomSkins=()=>media.CustomSkinList,
@@ -939,6 +1237,7 @@ internal sealed class Widget : Decorator, IDisposable {
                 string err;
                 var info=CustomSkins.ImportPng(skinsDir,name,idlePath,pressedPath,"",out err);
                 if(info==null)return null;
+                customIconCache.Clear();
                 media.ReloadCustomSkins(skinsDir);
                 RebuildAppearanceMenu();
                 ChooseAppearance(info.Key);
@@ -948,10 +1247,17 @@ internal sealed class Widget : Decorator, IDisposable {
                 bool removed=CustomSkins.Remove(skinsDir,id);
                 if(!removed)return false;
                 string removedKey=CustomSkinInfo.IdPrefix+id;
+                customIconCache.Clear();
                 media.ReloadCustomSkins(skinsDir);
                 RebuildAppearanceMenu();
-                if(string.Equals(pinnedName,removedKey,StringComparison.OrdinalIgnoreCase))ChooseAppearance(null);
-                else media.Select(currentModel,pinnedName);
+                if(string.Equals(pinnedName,removedKey,StringComparison.OrdinalIgnoreCase)){
+                    ChooseAppearance(null);
+                }else{
+                    media.Select(currentModel,pinnedName);
+                    RebuildShowMenu();
+                    SyncPatrolTimersAndMenu();
+                    if(shown){placedZoom=0;Place(true);}
+                }
                 return true;
             },
             OpenSkinsFolder=()=>{
@@ -1032,7 +1338,8 @@ internal sealed class Widget : Decorator, IDisposable {
         var mode=sw?RenderMode.SoftwareOnly:RenderMode.Default;
         if(surface!=null && !surface.IsDisposed && surface.CompositionTarget!=null && surface.CompositionTarget.RenderMode!=mode)
             surface.CompositionTarget.RenderMode=mode;
-        if(sw){
+        // Disable BitmapCache on animated sprites to avoid 24fps offscreen render-target churn.
+        if(sw || media.HasSpriteAnimation){
             if(portrait.CacheMode!=null)portrait.CacheMode=null;
         }else{
             if(portrait.CacheMode==null)portrait.CacheMode=new BitmapCache(2.0);
@@ -1040,8 +1347,11 @@ internal sealed class Widget : Decorator, IDisposable {
     }
     void LoadAlerts(){
         alerts=AlertSettings.Load(alertsPath);
+        media.SetCrawlerMode(alerts.CrawlerMode);
+        SyncFormMenuChecks();
         miniPeekItem.IsChecked=alerts.MiniPeek;
         showAllModelsItem.IsChecked=alerts.ShowAllModels;
+        SyncPatrolEdgeChecks();
         ApplyRenderMode();
         SyncSettingsWindow();
         if(!alerts.MicroAnim)StopMicroAnimations();
@@ -1065,7 +1375,7 @@ internal sealed class Widget : Decorator, IDisposable {
         return edge=="Bottom" || ((edge=="Left" || edge=="Right") && dock.Fraction>=0.80);
     }
     internal bool ShouldCollapseMiniPeek(){
-        return alerts.MiniPeek && IsBottomDockedForPeek() && shown && !miniHovered && !expanded && !pressed && !dragging
+        return alerts.MiniPeek && !media.IsPatrolSkin && IsBottomDockedForPeek() && shown && !miniHovered && !expanded && !pressed && !dragging
             && !sizeMenu.IsOpen && !approvalPending && (!alerts.MultiSession || otherWaitingCount==0) && !closedForSession;
     }
     internal void UpdateMiniPeekVisual(bool animate){
@@ -1107,6 +1417,7 @@ internal sealed class Widget : Decorator, IDisposable {
             var g=groups[(start+step)%groups.Count];
             if(g==null || g.Entries==null)continue;
             foreach(var e in g.Entries){
+                if(e==null)continue;
                 var p=Quota.PeriodOf(e.Window,e.Label,e.Id);
                 if(p==Quota.Period.FiveHours && fh==null)fh=e;
                 else if(p==Quota.Period.Weekly && wk==null)wk=e;
@@ -1116,8 +1427,8 @@ internal sealed class Widget : Decorator, IDisposable {
         if(fh==null && wk==null)return;
         decimal primary=fh!=null && fh.Fraction.HasValue?fh.Fraction.Value:(wk!=null && wk.Fraction.HasValue?wk.Fraction.Value:1m);
         miniQuotaDot.Fill=primary<0.15m?MiniDotLow:(primary<0.40m?MiniDotMid:MiniDotHigh);
-        string s1=fh!=null?fh.Value:"";
-        string s2=wk!=null?wk.Value:"";
+        string s1=fh!=null?(fh.Value??""):"";
+        string s2=wk!=null?(wk.Value??""):"";
         miniQuotaText.Text=s1!="" && s2!=""?(s1+" | "+s2):(s1!=""?s1:s2);
     }
     internal void SetAgentWorking(bool active){
@@ -1130,11 +1441,14 @@ internal sealed class Widget : Decorator, IDisposable {
         bool changed=active!=agentWorking || normalized!=activeTurnCount;
         activeTurnCount=normalized;
         agentWorking=active;
+        media.SetWorking(active);
+        if(changed)spriteAnimOriginElapsed=lifetime.Elapsed;
         if(active){
             nextUiaCheck=DateTime.MinValue;
             NoteActivity(false);
         }
         UpdateBreathingVisual();
+        SyncPatrolTimersAndMenu();
         if(changed && finished && shown && !pressed && !dragging && alerts.WorkingPulse)ReboundPortrait();
     }
     void ShowSessionBoardBubble(){
@@ -1156,7 +1470,10 @@ internal sealed class Widget : Decorator, IDisposable {
         double estBadgeW=(alerts.MultiSession && (activeTurnCount>=2 || approvalPending || otherWaitingCount>0)?102.0:30.0)*badgeZoom;
         double rawBadgeX=dock.IsLeft?(placedMascotLocalX+placedMascotWidth-30*zoom):(placedMascotLocalX+6*zoom);
         double badgeX=Math.Max(2,Math.Min(Math.Max(2,placedBoundsWidth-estBadgeW),rawBadgeX));
-        double badgeY=placedMascotLocalY+6*zoom;
+        bool topCrawler=media.IsPatrolSkin && !media.IsPlayingShow && !dragging && dock.EdgeName=="Top";
+        double badgeY=topCrawler
+            ?(placedMascotLocalY+Math.Max(6*zoom,placedMascotHeight-24*zoom))
+            :(placedMascotLocalY+6*zoom);
         Canvas.SetLeft(workingBadge,badgeX);Canvas.SetTop(workingBadge,Math.Max(0,badgeY));
     }
     void PositionZzzOverlay(double zoom){
@@ -1176,9 +1493,267 @@ internal sealed class Widget : Decorator, IDisposable {
         blinkEndTimer.Stop();
         media.SetBlinking(false);
     }
+    bool IsVerticalPatrolEdge(){
+        return media.IsPatrolSkin && !media.IsPlayingShow && !dragging &&
+            (dock.EdgeName=="Left" || dock.EdgeName=="Right");
+    }
+    double ComputePatrolWallAngle(){
+        if(!media.IsPatrolSkin || media.IsPlayingShow || dragging)return 0.0;
+        string edge=dock.EdgeName;
+        if(edge=="Top")return 180.0;
+        if(edge=="Left")return 90.0;
+        if(edge=="Right")return -90.0;
+        return 0.0;
+    }
+    void SyncPatrolWallTransform(double bw,double bh){
+        if(!media.IsPatrolSkin || media.IsPlayingShow || dragging){
+            patrolEdgeRotate.Angle=0.0;
+            patrolEdgeShift.X=0.0;
+            patrolEdgeShift.Y=0.0;
+            return;
+        }
+        double w=bw>0?bw:130.0;
+        double h=bh>0?bh:128.0;
+        string edge=dock.EdgeName;
+        if(edge=="Top"){
+            patrolEdgeRotate.Angle=180.0;
+            patrolEdgeShift.X=0.0;
+            patrolEdgeShift.Y=-h;
+        }else if(edge=="Left"){
+            patrolEdgeRotate.Angle=90.0;
+            patrolEdgeShift.X=-w/2.0;
+            patrolEdgeShift.Y=-h/2.0;
+        }else if(edge=="Right"){
+            patrolEdgeRotate.Angle=-90.0;
+            patrolEdgeShift.X=w/2.0;
+            patrolEdgeShift.Y=-h/2.0;
+        }else{
+            patrolEdgeRotate.Angle=0.0;
+            patrolEdgeShift.X=0.0;
+            patrolEdgeShift.Y=0.0;
+        }
+    }
+    void SyncPatrolEdgeChecks(){
+        patrolLoopItem.IsChecked=alerts.PatrolLoop;
+        string cur=dock.EdgeName;
+        foreach(var entry in patrolEdgeMenu.Items){
+            var mi=entry as MenuItem;
+            if(mi==null || ReferenceEquals(mi,patrolLoopItem))continue;
+            mi.IsChecked=!alerts.PatrolLoop && string.Equals(mi.Tag as string,cur,StringComparison.OrdinalIgnoreCase);
+        }
+    }
+    double PatrolFacingScale(){
+        if(media.IsPlayingShow)return 1.0;
+        bool invertedEdge=dock.EdgeName=="Top" || dock.EdgeName=="Right";
+        bool forwardMatchesLeft=invertedEdge?(patrolDir>0):(patrolDir<0);
+        return forwardMatchesLeft==media.PatrolFacesLeft?1.0:-1.0;
+    }
+    void OnPatrolRendering(object sender,EventArgs e){
+        if(!shown || closedForSession || (!media.IsPatrolSkin && !media.HasSpriteAnimation)){
+            SetPatrolRenderHook(false);
+            return;
+        }
+        int fps=media.SpriteAnimationFps;
+        if(fps>0 && media.HasSpriteAnimation){
+            long frameIdx=(long)Math.Floor((lifetime.Elapsed-spriteAnimOriginElapsed).TotalSeconds*fps);
+            media.SetSpriteFrameIndex(frameIdx);
+        }
+        if(media.IsPatrolSkin)StepPatrol();
+    }
+    void SetPatrolRenderHook(bool enable){
+        if(enable==patrolRenderHooked)return;
+        patrolRenderHooked=enable;
+        if(enable){
+            var now=lifetime.Elapsed;
+            lastPatrolElapsed=now;
+            spriteAnimOriginElapsed=now;
+            CompositionTarget.Rendering+=OnPatrolRendering;
+        }else{
+            CompositionTarget.Rendering-=OnPatrolRendering;
+        }
+    }
+    internal void SyncPatrolTimersAndMenu(){
+        bool isPatrol=media.IsPatrolSkin;
+        bool hasAnim=media.HasSpriteAnimation;
+        miniPeekItem.Visibility=isPatrol?Visibility.Collapsed:Visibility.Visible;
+        patrolSpeedMenu.Visibility=isPatrol?Visibility.Visible:Visibility.Collapsed;
+        patrolEdgeMenu.Visibility=isPatrol?Visibility.Visible:Visibility.Collapsed;
+        if(isPatrol)SyncPatrolEdgeChecks();
+        if(shown && !closedForSession && isPatrol){
+            double facing=PatrolFacingScale();
+            if(Math.Abs(portraitFacing.ScaleX-facing)>0.001)SetPortraitFacing(facing);
+            SyncPatrolWallTransform(button.Width,button.Height);
+        }
+        ApplyRenderMode();
+        SetPatrolRenderHook(shown && !closedForSession && (isPatrol || hasAnim));
+    }
+    bool TryAdvancePatrolCorner(string edge,bool hitStart,TimeSpan nowElapsed){
+        if(!alerts.PatrolLoop)return false;
+        string nextEdge;
+        double nextFrac;
+        int nextDir;
+        if(edge=="Bottom"){
+            nextEdge=hitStart?"Left":"Right";
+            nextFrac=1.0;
+            nextDir=-1;
+        }else if(edge=="Top"){
+            nextEdge=hitStart?"Left":"Right";
+            nextFrac=0.0;
+            nextDir=1;
+        }else if(edge=="Left"){
+            nextEdge=hitStart?"Top":"Bottom";
+            nextFrac=0.0;
+            nextDir=1;
+        }else if(edge=="Right"){
+            nextEdge=hitStart?"Top":"Bottom";
+            nextFrac=1.0;
+            nextDir=-1;
+        }else{
+            return false;
+        }
+        bool nextVertical=nextEdge=="Left" || nextEdge=="Right";
+        var nextMascot=new Size(130*placedZoom,(nextVertical?130:128)*placedZoom);
+        var nextRange=EdgeDock.Travel(placedClient,nextMascot);
+        if(nextVertical?(nextRange.Height<=1):(nextRange.Width<=1))return false;
+        dock.Restore(nextEdge,nextFrac);
+        var pos=dock.Position(nextRange);
+        if(nextEdge=="Top")pos=new Point(pos.X,0.0);
+        else if(nextEdge=="Left")pos=new Point(0.0,pos.Y);
+        else if(nextEdge=="Right")pos=new Point(Math.Max(0,placedClient.Width-nextMascot.Width),pos.Y);
+        else pos=new Point(pos.X,Math.Max(0,placedClient.Height-nextMascot.Height));
+        mascotAt=pos;
+        patrolDir=nextDir;
+        patrolResumeAt=nowElapsed+TimeSpan.FromMilliseconds(160);
+        SetPortraitFacing(PatrolFacingScale());
+        SyncPatrolWallTransform(nextMascot.Width,nextMascot.Height);
+        SyncPatrolEdgeChecks();
+        SyncSettingsWindow();
+        if(host!=IntPtr.Zero && surface!=null && !surface.IsDisposed)Place(false);
+        return true;
+    }
+    internal void StepPatrol(double? dtOverride=null){
+        var nowElapsed=lifetime.Elapsed;
+        double dt=dtOverride.HasValue?dtOverride.Value:(nowElapsed-lastPatrolElapsed).TotalSeconds;
+        lastPatrolElapsed=nowElapsed;
+        if(!shown || closedForSession || !media.IsPatrolSkin){
+            SetPatrolRenderHook(false);
+            return;
+        }
+        if(patrolPaused || media.IsPlayingShow || pressed || dragging || expanded || sizeMenu.IsOpen || approvalPending ||
+           button.IsMouseOver || miniQuotaPill.IsMouseOver || nowElapsed<patrolResumeAt)return;
+        if(dt<=0 || dt>0.25)dt=1.0/60.0;
+        if(placedClient.Width<=0 || placedClient.Height<=0 || placedZoom<=0)return;
+        string edge=dock.EdgeName;
+        bool vertical=edge=="Left" || edge=="Right";
+        var mascot=new Size(130*placedZoom,(vertical?130:128)*placedZoom);
+        var range=EdgeDock.Travel(placedClient,mascot);
+        bool turned=false;
+        if(vertical){
+            double minY=range.Top;
+            double maxY=range.Bottom;
+            if(maxY<=minY+1)return;
+            double nextY=mascotAt.Y+patrolDir*media.PatrolBaseSpeed*patrolSpeedMultiplier*dt;
+            if(nextY<=minY){
+                if(TryAdvancePatrolCorner(edge,true,nowElapsed))return;
+                nextY=minY;
+                patrolDir=1;
+                turned=true;
+            }else if(nextY>=maxY){
+                if(TryAdvancePatrolCorner(edge,false,nowElapsed))return;
+                nextY=maxY;
+                patrolDir=-1;
+                turned=true;
+            }
+            double wallX=edge=="Left"?0.0:Math.Max(0,placedClient.Width-mascot.Width);
+            mascotAt=new Point(wallX,nextY);
+            double frac=Math.Max(0.0,Math.Min(1.0,(nextY-minY)/(maxY-minY)));
+            dock.Restore(edge,frac);
+            if(turned){
+                patrolResumeAt=nowElapsed+TimeSpan.FromMilliseconds(220);
+                SetPortraitFacing(PatrolFacingScale());
+            }
+            if(host==IntPtr.Zero || surface==null || surface.IsDisposed)return;
+            // Zero-layout fast path along vertical wall interior while bubble stays stably above mascot
+            // and bounds are not corner-clipped from the bottom/top edge.
+            if(!turned && placedBubbleAbove && placedHostScale>0 && placedBoundsHeight>0 && lastWidth>0 && lastHeight>0 &&
+               placedEdgeName==edge && nextY>=placedBubbleHeight &&
+               placedAt.Y>8 && placedAt.Y+placedMascotHeight<placedClient.Height-8){
+                double boundsY=nextY-placedMascotLocalY;
+                if(boundsY>=0 && boundsY+placedBoundsHeight<=placedClient.Height){
+                    var origin=new POINT();
+                    if(ClientToScreen(host,ref origin)){
+                        int newLocalY=(int)Math.Round(boundsY*placedHostScale);
+                        int newScreenX=origin.X+placedLocalX;
+                        int newScreenY=origin.Y+newLocalY;
+                        if(newScreenX!=lastX || newScreenY!=lastY){
+                            if(SetWindowPos(surface.Handle,IntPtr.Zero,newScreenX,newScreenY,0,0,0x0215u)){
+                                lastX=newScreenX;lastY=newScreenY;
+                                placedLocalY=newLocalY;placedAt=mascotAt;
+                            }else{Place(false);}
+                        }else{
+                            placedLocalY=newLocalY;placedAt=mascotAt;
+                        }
+                        return;
+                    }
+                }
+            }
+            Place(false);
+            return;
+        }
+        double minX=range.Left;
+        double maxX=range.Right;
+        if(maxX<=minX+1)return;
+        double nextX=mascotAt.X+patrolDir*media.PatrolBaseSpeed*patrolSpeedMultiplier*dt;
+        if(nextX<=minX){
+            if(TryAdvancePatrolCorner(edge,true,nowElapsed))return;
+            nextX=minX;
+            patrolDir=1;
+            turned=true;
+        }else if(nextX>=maxX){
+            if(TryAdvancePatrolCorner(edge,false,nowElapsed))return;
+            nextX=maxX;
+            patrolDir=-1;
+            turned=true;
+        }
+        double wallY=edge=="Top"?0.0:Math.Max(0,placedClient.Height-mascot.Height);
+        mascotAt=new Point(nextX,wallY);
+        double hFrac=Math.Max(0.0,Math.Min(1.0,(nextX-minX)/(maxX-minX)));
+        dock.Restore(edge,hFrac);
+        if(turned){
+            patrolResumeAt=nowElapsed+TimeSpan.FromMilliseconds(220);
+            SetPortraitFacing(PatrolFacingScale());
+        }
+        if(host==IntPtr.Zero || surface==null || surface.IsDisposed)return;
+        // Zero-layout fast path: when moving across the interior of top/bottom edge with the bubble
+        // already centered over the mascot, slide the HWND directly via pure DWM SetWindowPos(SWP_NOSIZE).
+        bool bubbleCentered=Math.Abs(placedMascotLocalX-(placedBoundsWidth-placedMascotWidth)/2.0)<1.0;
+        if(!turned && bubbleCentered && placedHostScale>0 && placedBoundsWidth>0 && lastWidth>0 && lastHeight>0 && placedEdgeName==edge){
+            double boundsX=nextX-placedMascotLocalX;
+            if(boundsX>=0 && boundsX+placedBoundsWidth<=placedClient.Width){
+                var origin=new POINT();
+                if(ClientToScreen(host,ref origin)){
+                    int newLocalX=(int)Math.Round(boundsX*placedHostScale);
+                    int newScreenX=origin.X+newLocalX;
+                    int newScreenY=origin.Y+placedLocalY;
+                    if(newScreenX!=lastX || newScreenY!=lastY){
+                        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                        if(SetWindowPos(surface.Handle,IntPtr.Zero,newScreenX,newScreenY,0,0,0x0215u)){
+                            lastX=newScreenX;lastY=newScreenY;
+                            placedLocalX=newLocalX;placedAt=mascotAt;
+                        }else{Place(false);}
+                    }else{
+                        placedLocalX=newLocalX;placedAt=mascotAt;
+                    }
+                    return;
+                }
+            }
+        }
+        Place(false);
+    }
     void StopMicroAnimations(){
         StopBlink();
         SetDozingVisual(false,false);
+        SetPatrolRenderHook(false);
         twitchRotate.BeginAnimation(RotateTransform.AngleProperty,null);
         twitchRotate.Angle=0;
         nextBlinkAt=TimeSpan.Zero;
@@ -1274,7 +1849,7 @@ internal sealed class Widget : Decorator, IDisposable {
     }
     internal void StepMicroAnimations(TimeSpan elapsed){
         if(!alerts.MicroAnim || !shown || pressed || dragging || closedForSession ||
-           miniCollapsedVisual || media.IsLowWeekly || approvalPending){
+           miniCollapsedVisual || media.IsLowWeekly || approvalPending || media.IsPatrolSkin){
             if(pressed || dragging || approvalPending)lastActivityAt=elapsed;
             StopBlink();
             if(dozingVisual || media.IsDozing)SetDozingVisual(false,false);
@@ -1313,8 +1888,9 @@ internal sealed class Widget : Decorator, IDisposable {
     void UpdateBreathingVisual(){
         int waitingTotal=(approvalPending?1:0)+otherWaitingCount;
         bool showMulti=alerts.MultiSession && (activeTurnCount>=2 || waitingTotal>0);
-        bool shouldBreathe=agentWorking && alerts.WorkingPulse && shown && !pressed && !dragging && !closedForSession;
-        bool showBadge=shown && !pressed && !dragging && !closedForSession && (shouldBreathe || showMulti);
+        bool workingSpriteOverride=agentWorking && media.HasWorkingSprite;
+        bool shouldBreathe=agentWorking && alerts.WorkingPulse && !workingSpriteOverride && !media.IsPlayingShow && shown && !pressed && !dragging && !closedForSession;
+        bool showBadge=shown && !pressed && !dragging && !closedForSession && (shouldBreathe || (agentWorking && (workingSpriteOverride || media.IsPlayingShow)) || showMulti);
         if(showMulti){
             workingCountText.Text=activeTurnCount>=2?string.Format("{0} 任务",activeTurnCount):"";
             workingCountText.Visibility=activeTurnCount>=2?Visibility.Visible:Visibility.Collapsed;
@@ -1528,7 +2104,7 @@ internal sealed class Widget : Decorator, IDisposable {
         var current=surface;
         try{
             var state=await Task.Run(()=>{try{return ApprovalPrompt.ReadWindow(window);}catch(Exception){return null;}});
-            if(closedForSession || current!=surface || !IsWindow(window))return;
+            if(closedForSession || current!=surface || !shown || !IsWindow(window) || !IsWindowVisible(window) || IsIconic(window))return;
             if(state!=null)ApprovalChanged(state.Waiting);
         }finally{checkingApproval=false;}
     }
@@ -1620,7 +2196,7 @@ internal sealed class Widget : Decorator, IDisposable {
                     return Tuple.Create(st,wins);
                 }catch(Exception){return null;}
             });
-            if(current!=surface || ticket!=generation || !shown || pressed || sizeMenu.IsOpen ||
+            if(closedForSession || current!=surface || !shown || pressed || sizeMenu.IsOpen ||
                GetForegroundWindow()!=window)return;
             if(result!=null){
                 var state=result.Item1;
@@ -1842,6 +2418,7 @@ internal sealed class Widget : Decorator, IDisposable {
                 Math.Abs(pos.Y-pressAt.Y)<SystemParameters.MinimumVerticalDragDistance)return;
             quoteDeadline=TimeSpan.Zero;
             dragging=true;pointerSounds.StartHold();AnimatePortrait(null);if(expanded)SuspendBubble();
+            SyncPatrolWallTransform(button.Width,button.Height);
         }
         mascotAt=EdgeDock.Clamp(new Point(pos.X-grab.X,pos.Y-grab.Y),travel);
     }
@@ -1855,13 +2432,17 @@ internal sealed class Widget : Decorator, IDisposable {
         media.SetPressed(false);
         Point pos;Rect travel;int pid;
         bool ok=Pointer(out pos,out travel) && GetForegroundWindow()==host && Eligible(host,out pid) && pid==hostPid;
-        if(ok){
-            UpdateDrag(pos,travel);
-            if(dragging){SnapToEdge(mascotAt,travel);SaveLayout();}
-        }
-        bool click=ok && !dragging;
-        if(ok)pointerSounds.Up(e.Timestamp,dragging);else pointerSounds.Cancel();
+        if(ok)UpdateDrag(pos,travel);
+        bool wasDragging=dragging;
+        bool click=ok && !wasDragging;
+        if(ok)pointerSounds.Up(e.Timestamp,wasDragging);else pointerSounds.Cancel();
         pressed=false;dragging=false;button.ReleaseMouseCapture();e.Handled=true;
+        if(wasDragging){
+            if(ok){SnapToEdge(mascotAt,travel);SaveLayout();}
+            else SyncPatrolWallTransform(button.Width,button.Height);
+        }else{
+            SyncPatrolWallTransform(button.Width,button.Height);
+        }
         if(click){
             ReboundPortrait();
             ClickMascot();
@@ -1895,6 +2476,19 @@ internal sealed class Widget : Decorator, IDisposable {
         portraitFacing.BeginAnimation(ScaleTransform.ScaleXProperty,flip);
     }
     internal void SnapToEdge(Point position,Rect travel,bool animate=true) {
+        if(media.IsPatrolSkin){
+            dock.Snap(position,travel);
+            if(dock.Fraction<=0.05)patrolDir=1;
+            else if(dock.Fraction>=0.95)patrolDir=-1;
+            placedZoom=0;
+            SetPortraitFacing(PatrolFacingScale());
+            SyncPatrolWallTransform(button.Width,button.Height);
+            SyncPatrolEdgeChecks();
+            patrolResumeAt=lifetime.Elapsed+TimeSpan.FromMilliseconds(250);
+            SyncSettingsWindow();
+            UpdateMiniPeekVisual(false);
+            return;
+        }
         bool wasLeft=dock.IsLeft;
         dock.Snap(position,travel);
         bool flipped=wasLeft!=dock.IsLeft;
@@ -1902,6 +2496,7 @@ internal sealed class Widget : Decorator, IDisposable {
         double target=dock.IsLeft?-1:1;
         if(animate && flipped && shown)FlipPortrait(target);
         else SetPortraitFacing(target);
+        SyncPatrolEdgeChecks();
         SyncSettingsWindow();
         UpdateMiniPeekVisual(false);
     }
@@ -1936,6 +2531,22 @@ internal sealed class Widget : Decorator, IDisposable {
             var sep=entry as Separator;
             if(sep!=null)sep.Style=sepStyle;
         }
+        foreach(var entry in formMenu.Items){
+            var item=entry as MenuItem;
+            if(item!=null)item.Style=itemStyle;
+        }
+        foreach(var entry in patrolSpeedMenu.Items){
+            var item=entry as MenuItem;
+            if(item!=null)item.Style=itemStyle;
+            var sep=entry as Separator;
+            if(sep!=null)sep.Style=sepStyle;
+        }
+        foreach(var entry in patrolEdgeMenu.Items){
+            var item=entry as MenuItem;
+            if(item!=null)item.Style=itemStyle;
+            var sep=entry as Separator;
+            if(sep!=null)sep.Style=sepStyle;
+        }
         foreach(var entry in appearanceMenu.Items){
             var item=entry as MenuItem;
             if(item!=null)item.Style=itemStyle;
@@ -1946,6 +2557,91 @@ internal sealed class Widget : Decorator, IDisposable {
         sizeMenu.Opened+=(s,e)=>{RefreshMenuTheme();UpdateMiniPeekVisual(false);};
     }
     bool? previousDark;
+    static readonly System.Text.RegularExpressions.Regex SurfaceBgColorPattern=new System.Text.RegularExpressions.Regex(
+        "\"hubSurfaceBackgroundColor\"\\s*:\\s*\"#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\"",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    static readonly object ThemeCacheLock=new object();
+    static DateTime cachedThemeMtime;
+    static long cachedThemeLength=-1;
+    static bool cachedThemeValid;
+    static bool cachedThemeDark;
+    internal static bool TryParseSurfaceDarkColor(string text,out bool dark){
+        dark=false;
+        if(string.IsNullOrEmpty(text))return false;
+        var match=SurfaceBgColorPattern.Match(text);
+        if(!match.Success)return false;
+        string hex=match.Groups[1].Value;
+        int r,g,b;
+        try{
+            if(hex.Length==3){
+                r=Convert.ToInt32(new string(hex[0],2),16);
+                g=Convert.ToInt32(new string(hex[1],2),16);
+                b=Convert.ToInt32(new string(hex[2],2),16);
+            }else if(hex.Length==6){
+                r=Convert.ToInt32(hex.Substring(0,2),16);
+                g=Convert.ToInt32(hex.Substring(2,2),16);
+                b=Convert.ToInt32(hex.Substring(4,2),16);
+            }else if(hex.Length==8){
+                // CSS #RRGGBBAA
+                r=Convert.ToInt32(hex.Substring(0,2),16);
+                g=Convert.ToInt32(hex.Substring(2,2),16);
+                b=Convert.ToInt32(hex.Substring(4,2),16);
+            }else{
+                return false;
+            }
+        }catch(Exception){return false;}
+        double luma=0.299*r+0.587*g+0.114*b;
+        dark=luma<128.0;
+        return true;
+    }
+    static bool TryReadHostStorageTheme(out bool dark){
+        dark=false;
+        try{
+            string appData=Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if(string.IsNullOrEmpty(appData))return false;
+            string path=Path.Combine(appData,"Antigravity","app_storage.json");
+            var info=new FileInfo(path);
+            if(!info.Exists || info.Length<=0)return false;
+            DateTime mtime=info.LastWriteTimeUtc;
+            long len=info.Length;
+            lock(ThemeCacheLock){
+                if(len==cachedThemeLength && mtime==cachedThemeMtime){
+                    dark=cachedThemeDark;
+                    return cachedThemeValid;
+                }
+            }
+            // Read bounded head (and tail if >64 KB) windows to stay fast even on large storage files.
+            int take=(int)Math.Min(65536,len);
+            byte[] buf=new byte[take];
+            bool parsedDark=false;
+            bool ok=false;
+            using(var fs=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+                int read=0;
+                while(read<take){
+                    int n=fs.Read(buf,read,take-read);
+                    if(n<=0)break;
+                    read+=n;
+                }
+                if(read>0)ok=TryParseSurfaceDarkColor(Encoding.UTF8.GetString(buf,0,read),out parsedDark);
+                if(!ok && len>take){
+                    fs.Seek(len-take,SeekOrigin.Begin);
+                    read=0;
+                    while(read<take){
+                        int n=fs.Read(buf,read,take-read);
+                        if(n<=0)break;
+                        read+=n;
+                    }
+                    if(read>0)ok=TryParseSurfaceDarkColor(Encoding.UTF8.GetString(buf,0,read),out parsedDark);
+                }
+            }
+            lock(ThemeCacheLock){
+                cachedThemeMtime=mtime;cachedThemeLength=len;
+                cachedThemeValid=ok;cachedThemeDark=parsedDark;
+            }
+            dark=parsedDark;
+            return ok;
+        }catch(Exception){return false;}
+    }
     internal static bool TryReadDarkFrame(IntPtr window,out bool dark){
         dark=false;
         if(window==IntPtr.Zero)return false;
@@ -1960,9 +2656,14 @@ internal sealed class Widget : Decorator, IDisposable {
     bool RefreshMenuTheme(){
         if(SystemParameters.HighContrast)return false;
         bool hostDark;
+        // Win11 supports reading DWMWA_USE_IMMERSIVE_DARK_MODE directly; on Win10 (where it is
+        // write-only) fall back to Antigravity's persisted surface background before OS AppsUseLightTheme.
         bool dark=TryReadDarkFrame(host,out hostDark)
-            ?hostDark:Equals(Microsoft.Win32.Registry.GetValue(
-                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1),0);
+            ?hostDark
+            :(TryReadHostStorageTheme(out hostDark)
+                ?hostDark
+                :Equals(Microsoft.Win32.Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1),0));
         ApplyMenuTheme(dark);
         return dark;
     }
@@ -1995,12 +2696,22 @@ internal sealed class Widget : Decorator, IDisposable {
             if(settingsWindow!=null)settingsWindow.RefreshTitleBarTheme(dark);
         }
     }
+    MenuItem CreateZoomMenuItem() {
+        var row=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        var label=new TextBlock{Text="调整大小",VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,8,0)};
+        var value=new TextBlock{TextAlignment=TextAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Width=42};
+        value.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Value"){Source=zoomSlider,StringFormat="{0:0}%"});
+        System.Windows.Automation.AutomationProperties.SetLabeledBy(zoomSlider,label);
+        row.Children.Add(label);row.Children.Add(zoomSlider);row.Children.Add(value);
+        return new MenuItem{Header=row,StaysOpenOnClick=true};
+    }
     readonly ModelSelectorEvents modelEvents=new ModelSelectorEvents();
     int modelRevision;
-    internal void Attach(IntPtr parent,int verifiedPid=0) {
+    internal void Attach(IntPtr parent,int verifiedPid=0,bool preserveModel=false) {
         UnhookHostEvents();
         if(surface!=null)surface.Dispose();
-        shown=false;placedZoom=0;placedHostScale=0;placedSurfaceScale=Matrix.Identity;placedLocalX=0;placedLocalY=0;
+        shown=false;placedZoom=0;placedShowScale=0;placedShowAspect=0;placedShowInset=0;placedHostScale=0;placedSurfaceScale=Matrix.Identity;placedLocalX=0;placedLocalY=0;
+        placedBoundsWidth=0;placedBoundsHeight=0;placedMascotWidth=0;placedMascotHeight=0;placedBubbleHeight=0;placedPatrolAngle=0;placedEdgeName=null;placedDragging=false;placedBubbleAbove=false;
         lastX=int.MinValue;lastY=int.MinValue;lastWidth=0;lastHeight=0;
         if(!ReferenceEquals(layout.RenderTransform,Transform.Identity))layout.RenderTransform=Transform.Identity;
         var origin=new POINT();
@@ -2024,11 +2735,14 @@ internal sealed class Widget : Decorator, IDisposable {
             if(usageWindow!=null)usageWindow.Close();
             if(settingsWindow!=null)settingsWindow.Close();
             miniLeaveTimer.Stop();miniHovered=false;
+            if(button.IsMouseCaptured)button.ReleaseMouseCapture();
+            CancelPressState();
             surface=null;host=IntPtr.Zero;hostPid=0;shown=false;
-            SetPortraitFacing(dock.IsLeft?-1:1);
+            SetPortraitFacing(media.IsPatrolSkin?PatrolFacingScale():(dock.IsLeft?-1:1));
+            StopMicroAnimations();
             UpdateBreathingVisual();
             UpdateMiniPeekVisual(false);
-            modelEvents.Watch(IntPtr.Zero,null);
+            if(!closedForSession)modelEvents.Watch(IntPtr.Zero,null);
             approvalPending=false;
             sizeMenu.IsOpen=false;
             inFlight=null;queryHost=IntPtr.Zero;
@@ -2038,7 +2752,7 @@ internal sealed class Widget : Decorator, IDisposable {
         HookHostEvents(parent);
         nextCheck=DateTime.MinValue;
         nextUiaCheck=DateTime.MinValue;
-        SetSelectedModel(null);
+        if(!preserveModel)SetSelectedModel(null);
         surface.SizeToContent=SizeToContent.Manual;
         surface.CompositionTarget.BackgroundColor=Colors.Transparent;
         ApplyRenderMode();
@@ -2057,7 +2771,9 @@ internal sealed class Widget : Decorator, IDisposable {
         shown=false;
         miniLeaveTimer.Stop();miniHovered=false;
         approvalPending=false;
-        SetPortraitFacing(dock.IsLeft?-1:1);
+        if(button.IsMouseCaptured)button.ReleaseMouseCapture();
+        CancelPressState();
+        SetPortraitFacing(media.IsPatrolSkin?PatrolFacingScale():(dock.IsLeft?-1:1));
         StopMicroAnimations();
         UpdateBreathingVisual();
         UpdateMiniPeekVisual(false);
@@ -2072,15 +2788,38 @@ internal sealed class Widget : Decorator, IDisposable {
         ApplyDpiCompensation(hostScale,surfaceScale);
         if(shown && !IsWindowVisible(surface.Handle))force=true;
         if(!IsWindowEnabled(surface.Handle))EnableWindow(surface.Handle,true);
-        double zoom=Math.Min(zoomSlider.Value/100.0,Math.Min(client.Width/130,client.Height/128));
-        var mascot=new Size(130*zoom,128*zoom);
+        double showScale=media.ActiveShowScale;
+        double showAspect=media.ActiveShowAspect;
+        double showInset=media.ActiveShowHitboxInset;
+        bool verticalPatrol=IsVerticalPatrolEdge();
+        double baseH=(verticalPatrol?130:128)*showScale;
+        double baseW=(media.IsPlayingShow && showAspect>0)?baseH*Math.Max(0.5,Math.Min(2.2,showAspect)):130*showScale;
+        double hitBaseW=baseW*Math.Max(0.3,1.0-2.0*showInset);
+        double zoom=Math.Min(zoomSlider.Value/100.0,Math.Min(client.Width/hitBaseW,client.Height/baseH));
+        var visualSize=new Size(baseW*zoom,baseH*zoom);
+        double insetX=visualSize.Width*showInset;
+        var mascot=new Size(Math.Max(1,visualSize.Width-2*insetX),visualSize.Height);
         var range=EdgeDock.Travel(client,mascot);
         mascotAt=dragging?EdgeDock.Clamp(mascotAt,range):dock.Position(range);
-        if(!dragging && alerts.MiniPeek && IsBottomDockedForPeek()){
-            // Flush-lock bottom edge at 0px in Mini Peek mode so the flat cropped edge has zero gap.
-            mascotAt=new Point(mascotAt.X,Math.Max(0,client.Height-mascot.Height));
+        if(!dragging){
+            if(media.IsPatrolSkin && !media.IsPlayingShow){
+                // Flush-lock 0px against whichever wall the crawler is attached to.
+                string edge=dock.EdgeName;
+                if(edge=="Top")mascotAt=new Point(mascotAt.X,0);
+                else if(edge=="Left")mascotAt=new Point(0,mascotAt.Y);
+                else if(edge=="Right")mascotAt=new Point(Math.Max(0,client.Width-mascot.Width),mascotAt.Y);
+                else mascotAt=new Point(mascotAt.X,Math.Max(0,client.Height-mascot.Height));
+            }else if((media.IsPatrolSkin && dock.EdgeName=="Bottom") || (alerts.MiniPeek && IsBottomDockedForPeek())){
+                // Flush-lock bottom edge at 0px for bottom-docked showcases and Mini Peek.
+                mascotAt=new Point(mascotAt.X,Math.Max(0,client.Height-mascot.Height));
+            }
         }
-        if(shown && !force && client==placedClient && hostScale==placedHostScale && surfaceScale==placedSurfaceScale && zoom==placedZoom && mascotAt==placedAt){
+        double desiredPatrolAngle=ComputePatrolWallAngle();
+        if(shown && !force && client==placedClient && hostScale==placedHostScale && surfaceScale==placedSurfaceScale &&
+           zoom==placedZoom && showScale==placedShowScale && Math.Abs(showAspect-placedShowAspect)<0.001 &&
+           Math.Abs(showInset-placedShowInset)<0.001 && placedEdgeName==dock.EdgeName &&
+           Math.Abs(desiredPatrolAngle-placedPatrolAngle)<0.01 && placedDragging==dragging &&
+           Math.Abs(mascotAt.X-placedAt.X)<0.01 && Math.Abs(mascotAt.Y-placedAt.Y)<0.01){
             int sx=origin.X+placedLocalX,sy=origin.Y+placedLocalY;
             bool moved=sx!=lastX || sy!=lastY;
             bool alreadyPlaced=true;
@@ -2097,11 +2836,31 @@ internal sealed class Widget : Decorator, IDisposable {
             return;
         }
         button.Width=mascot.Width;button.Height=mascot.Height;
-        Rect bounds=new Rect(mascotAt,mascot);
-        // Reserve space for the bulge on each side and the upward rebound.
-        double sideRoom=mascot.Width*(1-PressedHeight)*WidthGainPerHeightLost/2;
-        double headRoom=mascot.Height*(ReboundHeight-1);
-        bounds=new Rect(bounds.X-sideRoom,bounds.Y-headRoom,bounds.Width+2*sideRoom,bounds.Height+headRoom);
+        SyncPatrolWallTransform(mascot.Width,mascot.Height);
+        if(insetX>0.01){
+            portrait.IsHitTestVisible=false;
+            portrait.Width=visualSize.Width;
+            portrait.Height=visualSize.Height;
+            portrait.Margin=new Thickness(-insetX,0,-insetX,0);
+        }else{
+            portrait.IsHitTestVisible=true;
+            if(!double.IsNaN(portrait.Width))portrait.Width=double.NaN;
+            if(!double.IsNaN(portrait.Height))portrait.Height=double.NaN;
+            if(portrait.Margin.Left!=0 || portrait.Margin.Right!=0)portrait.Margin=new Thickness(0);
+        }
+        Rect bounds=new Rect(mascotAt.X-insetX,mascotAt.Y,visualSize.Width,visualSize.Height);
+        // Reserve space for the bulge along the wall and the inward rebound perpendicular to the wall.
+        double sideRoom=visualSize.Width*(1-PressedHeight)*WidthGainPerHeightLost/2;
+        double headRoom=visualSize.Height*(ReboundHeight-1);
+        if(!dragging && media.IsPatrolSkin && !media.IsPlayingShow){
+            string edge=dock.EdgeName;
+            if(edge=="Top")bounds=new Rect(bounds.X-sideRoom,bounds.Y,bounds.Width+2*sideRoom,bounds.Height+headRoom);
+            else if(edge=="Left")bounds=new Rect(bounds.X,bounds.Y-sideRoom,bounds.Width+headRoom,bounds.Height+2*sideRoom);
+            else if(edge=="Right")bounds=new Rect(bounds.X-headRoom,bounds.Y-sideRoom,bounds.Width+headRoom,bounds.Height+2*sideRoom);
+            else bounds=new Rect(bounds.X-sideRoom,bounds.Y-headRoom,bounds.Width+2*sideRoom,bounds.Height+headRoom);
+        }else{
+            bounds=new Rect(bounds.X-sideRoom,bounds.Y-headRoom,bounds.Width+2*sideRoom,bounds.Height+headRoom);
+        }
         bounds.Intersect(new Rect(client));
         // Reserve the transparent bubble area even while it is hidden. Moving or
         // resizing a layered HWND on click can expose a frame without the portrait.
@@ -2116,9 +2875,13 @@ internal sealed class Widget : Decorator, IDisposable {
         Canvas.SetLeft(button,mascotAt.X-bounds.X);Canvas.SetTop(button,mascotAt.Y-bounds.Y);
         Canvas.SetLeft(bubble,speech.X-bounds.X);Canvas.SetTop(bubble,speech.Y-bounds.Y);
         placedBoundsWidth=bounds.Width;
+        placedBoundsHeight=bounds.Height;
         placedMascotLocalX=mascotAt.X-bounds.X;
         placedMascotLocalY=mascotAt.Y-bounds.Y;
         placedMascotWidth=mascot.Width;
+        placedMascotHeight=mascot.Height;
+        placedBubbleHeight=size.Height;
+        placedBubbleAbove=speech.Y<mascotAt.Y;
         PositionWorkingBadge(zoom);
         if(dozingVisual)PositionZzzOverlay(zoom);
         double pillZoom=Math.Max(0.80,Math.Min(1.20,zoom));
@@ -2134,7 +2897,8 @@ internal sealed class Widget : Decorator, IDisposable {
         IntPtr zAfter=sizeMenu.IsOpen?IntPtr.Zero:InsertAfterForHost(host,surface.Handle,out zAlready);
         bool skipZ=sizeMenu.IsOpen || zAlready;
         if(!shown || force || surfaceScale!=placedSurfaceScale || x!=lastX || y!=lastY || w!=lastWidth || h!=lastHeight){
-            uint swp=skipZ?0x0254u:0x0250u; // SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER [| SWP_NOZORDER]
+            bool sameSize=shown && !force && surfaceScale==placedSurfaceScale && w==lastWidth && h==lastHeight;
+            uint swp=(skipZ?0x0254u:0x0250u)|(sameSize?0x0001u:0u); // + SWP_NOSIZE when dimensions are unchanged
             if(!SetWindowPos(surface.Handle,zAfter,x,y,w,h,swp)){placedZoom=0;return;}
             shown=true;
             lastX=x;lastY=y;lastWidth=w;lastHeight=h;
@@ -2142,7 +2906,9 @@ internal sealed class Widget : Decorator, IDisposable {
             SetWindowPos(surface.Handle,zAfter,0,0,0,0,0x0213);
         }
         placedLocalX=localX;placedLocalY=localY;
-        placedClient=client;placedHostScale=hostScale;placedSurfaceScale=surfaceScale;placedAt=mascotAt;placedZoom=zoom;
+        placedClient=client;placedHostScale=hostScale;placedSurfaceScale=surfaceScale;placedAt=mascotAt;
+        placedZoom=zoom;placedShowScale=showScale;placedShowAspect=showAspect;placedShowInset=showInset;
+        placedEdgeName=dock.EdgeName;placedPatrolAngle=patrolEdgeRotate.Angle;placedDragging=dragging;
         if(miniCollapsedVisual)UpdateMiniPeekVisual(false);
     }
     TimeSpan nextDiscovery;
@@ -2168,9 +2934,9 @@ internal sealed class Widget : Decorator, IDisposable {
             try{leader=singleton.WaitOne(0);}catch(AbandonedMutexException){leader=true;}
             if(!leader)return;
             SubscribeEnvironmentEvents();
-            LoadAppearance();
-            LoadLayout();
             LoadAlerts();
+            LoadLayout();
+            LoadAppearance();
             customSounds.Load();
         }
         FollowWindow(GetForegroundWindow());
@@ -2187,7 +2953,12 @@ internal sealed class Widget : Decorator, IDisposable {
         }
         if(sizeMenu.IsOpen){
             var popup=PresentationSource.FromVisual(sizeMenu) as HwndSource;
-            var subPopup=appearanceMenu.IsSubmenuOpen && appearanceMenu.Items.Count>0?PresentationSource.FromVisual((MenuItem)appearanceMenu.Items[0]) as HwndSource:null;
+            Visual subVisual=formMenu.IsSubmenuOpen && formMenu.Items.Count>0?formMenu.Items[0] as Visual:
+                (appearanceMenu.IsSubmenuOpen && appearanceMenu.Items.Count>0?appearanceMenu.Items[0] as Visual:
+                (patrolSpeedMenu.IsSubmenuOpen && patrolSpeedMenu.Items.Count>0?patrolSpeedMenu.Items[0] as Visual:
+                (patrolEdgeMenu.IsSubmenuOpen && patrolEdgeMenu.Items.Count>0?patrolEdgeMenu.Items[0] as Visual:
+                (showAnimMenu.IsSubmenuOpen && showAnimMenu.Items.Count>0?showAnimMenu.Items[0] as Visual:null))));
+            var subPopup=subVisual!=null?PresentationSource.FromVisual(subVisual) as HwndSource:null;
             if((surface!=null && front==surface.Handle) || (popup!=null && front==popup.Handle) ||
                 (subPopup!=null && front==subPopup.Handle))front=host;
         }
@@ -2215,7 +2986,7 @@ internal sealed class Widget : Decorator, IDisposable {
             if(sizeMenu.IsOpen)sizeMenu.IsOpen=false;
             if(button.IsMouseCaptured)button.ReleaseMouseCapture();
             // The host can close between foreground discovery and child creation.
-            try { Attach(target,pid); } catch(System.ComponentModel.Win32Exception e) { ErrorLog.Write("Widget.Attach",e); return; }
+            try { Attach(target,pid,sameHost && preservedModel!=null); } catch(System.ComponentModel.Win32Exception e) { ErrorLog.Write("Widget.Attach",e); return; }
             if(preservedModel!=null){
                 currentModel=preservedModel;
                 media.Select(currentModel,pinnedName);
@@ -2230,6 +3001,7 @@ internal sealed class Widget : Decorator, IDisposable {
         if(shown){
             UpdateBreathingVisual();
             StepMicroAnimations(lifetime.Elapsed);
+            SyncPatrolTimersAndMenu();
             if(!wasShown || changed)UpdateMiniPeekVisual(false);
             UpdateVisibleBalance(!wasShown);
             if(leader && !pressed && !sizeMenu.IsOpen && DateTime.UtcNow>=nextSayCheck){
@@ -2251,7 +3023,7 @@ internal sealed class Widget : Decorator, IDisposable {
         if(closedForSession)return;
         SaveLayout();
         closedForSession=true;
-        SetPortraitFacing(dock.IsLeft?-1:1);
+        SetPortraitFacing(media.IsPatrolSkin?PatrolFacingScale():(dock.IsLeft?-1:1));
         StopMicroAnimations();
         UpdateBreathingVisual();
         UpdateMiniPeekVisual(false);
@@ -2265,11 +3037,20 @@ internal sealed class Widget : Decorator, IDisposable {
         if(settingsWindow!=null)settingsWindow.Close();
         sizeMenu.IsOpen=false;
         if(button.IsMouseCaptured)button.ReleaseMouseCapture();
+        media.SetPressed(false);
+        pressed=false;dragging=false;
         pointerSounds.Cancel();
         audio.Dispose();
         Collapse();
         modelEvents.Watch(IntPtr.Zero,null);
         if(surface!=null)surface.Dispose();
     }
-    public void Dispose(){CloseForSession();balanceChanged.Dispose();if(leader) singleton.ReleaseMutex();singleton.Dispose();}
+    public void Dispose(){
+        if(disposed)return;
+        disposed=true;
+        CloseForSession();
+        balanceChanged.Dispose();
+        if(leader)singleton.ReleaseMutex();
+        singleton.Dispose();
+    }
 }

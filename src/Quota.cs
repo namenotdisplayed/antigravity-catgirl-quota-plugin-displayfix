@@ -149,9 +149,11 @@ internal static class Quota {
         return DateTimeOffset.TryParse(raw,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out reset);
     }
     static bool HiddenModel(IDictionary<string,object> row,string idKey){
-        string names=Text(row,"displayName")+" "+Text(row,idKey)+" "+Text(row,"modelId");
+        string id=Text(row,idKey);
+        string names=Text(row,"displayName")+" "+id+" "+Text(row,"modelId");
         return names.IndexOf("claude",StringComparison.OrdinalIgnoreCase)>=0 ||
-               names.IndexOf("gpt",StringComparison.OrdinalIgnoreCase)>=0;
+               names.IndexOf("gpt",StringComparison.OrdinalIgnoreCase)>=0 ||
+               id.StartsWith("3p-",StringComparison.OrdinalIgnoreCase);
     }
     static Tuple<string,string> BucketKey(IDictionary<string,object> bucket){
         string id=Text(bucket,"bucketId");
@@ -261,6 +263,9 @@ internal static class Quota {
         }catch(IOException ioe){
             if(deadline.IsCancellationRequested || IsTimeoutException(ioe))return "额度查询超时。";
             return "后台额度服务暂时不可用。";
+        }catch(ObjectDisposedException){
+            if(deadline.IsCancellationRequested)return "额度查询超时。";
+            return "后台额度服务暂时不可用。";
         }
     }
     internal static Balance Read(IntPtr window) { return Read(window,false); }
@@ -327,19 +332,29 @@ internal static class Quota {
         }
         if(liveServers.Count==0){error="未找到当前反重力的后台额度服务。";return false;}
         var json=new JavaScriptSerializer();
-        foreach(string f in Directory.EnumerateFiles(directory,"hub_*.json")){
-            try{
-                var h=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(f));
-                int server,port;
-                if(!int.TryParse(Text(h,"pid"),out server)||!liveServers.Contains(server)||
-                   !int.TryParse(Text(h,"httpPort"),out port)||port<=0||port>65535||!OwnsPort(server,port))continue;
-                string ticket=Text(h,"csrfToken");if(string.IsNullOrWhiteSpace(ticket))continue;
-                if(activePort!=0 && (activePort!=port || activeServer!=server)){
-                    error="检测到多个反重力实例，无法确认当前账户。";return false;
-                }
-                activePort=port;activeServer=server;auth=ticket;
-            }catch(ArgumentException){}catch(IOException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}catch(UnauthorizedAccessException){}
-        }
+        IEnumerable<string> hubFiles;
+        try{hubFiles=Directory.EnumerateFiles(directory,"hub_*.json");}
+        catch(IOException){error="未找到当前反重力的后台额度服务。";return false;}
+        catch(UnauthorizedAccessException){error="未找到当前反重力的后台额度服务。";return false;}
+        try{
+            foreach(string f in hubFiles){
+                try{
+                    string hubText;
+                    using(var fs=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                    using(var sr=new StreamReader(fs,Encoding.UTF8))
+                        hubText=sr.ReadToEnd();
+                    var h=json.Deserialize<Dictionary<string,object>>(hubText);
+                    int server,port;
+                    if(!int.TryParse(Text(h,"pid"),out server)||!liveServers.Contains(server)||
+                       !int.TryParse(Text(h,"httpPort"),out port)||port<=0||port>65535||!OwnsPort(server,port))continue;
+                    string ticket=Text(h,"csrfToken");if(string.IsNullOrWhiteSpace(ticket))continue;
+                    if(activePort!=0 && (activePort!=port || activeServer!=server)){
+                        error="检测到多个反重力实例，无法确认当前账户。";return false;
+                    }
+                    activePort=port;activeServer=server;auth=ticket;
+                }catch(ArgumentException){}catch(IOException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}catch(UnauthorizedAccessException){}
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
         if(activePort==0){error="未找到当前反重力的后台额度服务。";return false;}
         return true;
     }
@@ -449,6 +464,12 @@ internal static class Quota {
                 }
                 ClearServerCache();
                 if(attempt==0 && fromCache)continue;
+                return new ConversationInfo();
+            }catch(InvalidDataException){
+                return new ConversationInfo();
+            }catch(ArgumentException){
+                return new ConversationInfo();
+            }catch(InvalidOperationException){
                 return new ConversationInfo();
             }catch(Exception){
                 ClearServerCache();

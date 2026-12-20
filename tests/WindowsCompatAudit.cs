@@ -55,6 +55,46 @@ internal static class WindowsCompatAudit {
             w11Next.SequenceEqual(new[]{DesktopAlert.AppId,DesktopAlert.FallbackAppId}),
             "Windows 11 preserves custom catgirl AppID first with Antigravity fallback");
 
+        // Dynamic Win10 resolution: prefer discovered Start Menu AUMID if installed, otherwise custom AppId with .lnk.
+        Check(DesktopAlert.ResolveCandidateAppIds(19045,DesktopAlert.FallbackAppId)
+                .SequenceEqual(new[]{DesktopAlert.FallbackAppId,DesktopAlert.AppId}),
+            "Win10 with installed Antigravity shortcut keeps Antigravity AppID first");
+        Check(DesktopAlert.ResolveCandidateAppIds(19045,"Google.Antigravity.New")
+                .SequenceEqual(new[]{"Google.Antigravity.New",DesktopAlert.AppId,DesktopAlert.FallbackAppId}),
+            "Win10 adapts automatically if Antigravity Start Menu shortcut changes AppID");
+        Check(DesktopAlert.ResolveCandidateAppIds(19045,null)
+                .SequenceEqual(new[]{DesktopAlert.AppId,DesktopAlert.FallbackAppId}),
+            "Win10 without Antigravity Start Menu shortcut prefers custom shortcut-backed AppID");
+        Check(DesktopAlert.ResolveCandidateAppIds(22631,null)
+                .SequenceEqual(new[]{DesktopAlert.AppId,DesktopAlert.FallbackAppId}),
+            "Win11 ignores Start Menu discovery and uses custom AppID first");
+
+        // Verify WinRT isolation: DesktopAlert class fields must not directly reference Windows.* WinRT types
+        // so PlayChime and pure-Win32 helpers cannot trigger TypeInitializationException on stripped OSes.
+        foreach(var f in typeof(DesktopAlert).GetFields(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static|BindingFlags.Instance)){
+            string typeName=f.FieldType.FullName??"";
+            Check(!typeName.Contains("Windows.UI.Notifications") && !typeName.Contains("Windows.Data.Xml"),
+                "DesktopAlert fields isolate WinRT types inside nested bridge: "+f.Name+" -> "+typeName);
+        }
+
+        // Verify Start Menu .lnk creation and PKEY_AppUserModel_ID round-trip on an MTA ThreadPool thread.
+        string lnkDir=Path.Combine(Path.GetTempPath(),"qb-lnk-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(lnkDir);
+        try{
+            string lnkPath=Path.Combine(lnkDir,"QuotaBuddyTest.lnk");
+            string selfExe=Assembly.GetExecutingAssembly().Location;
+            bool roundTrip=Task.Run(()=>{
+                if(!DesktopAlert.EnsureStartMenuShortcut(lnkPath,DesktopAlert.AppId,selfExe))return false;
+                string readId,readTarget;
+                if(!DesktopAlert.TryReadShortcutInfo(lnkPath,out readId,out readTarget))return false;
+                if(!string.Equals(readId,DesktopAlert.AppId,StringComparison.Ordinal))return false;
+                if(!string.Equals(Path.GetFullPath(readTarget),Path.GetFullPath(selfExe),StringComparison.OrdinalIgnoreCase))return false;
+                // Idempotent re-call should succeed without rewriting.
+                return DesktopAlert.EnsureStartMenuShortcut(lnkPath,DesktopAlert.AppId,selfExe);
+            }).GetAwaiter().GetResult();
+            Check(roundTrip,"Start Menu .lnk writes and reads PKEY_AppUserModel_ID cleanly from MTA ThreadPool thread");
+        }finally{if(Directory.Exists(lnkDir))Directory.Delete(lnkDir,true);}
+
         // 1. Synchronous throw on first candidate falls back cleanly to second candidate.
         var attempts=new List<string>();
         int fallbacks=0;
@@ -225,17 +265,97 @@ internal static class WindowsCompatAudit {
         }finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
     }
 
+    static void TestZOrderInsertAfterFiltering(){
+        IntPtr host=new IntPtr(100);
+        IntPtr overlay=new IntPtr(200);
+        IntPtr cloakedUwp=new IntPtr(301);
+        IntPtr cloakedOtherDesktop=new IntPtr(302);
+        IntPtr hiddenWnd=new IntPtr(303);
+        IntPtr normalChrome=new IntPtr(304);
+        IntPtr topmostTray=new IntPtr(305);
+
+        // 1. Cloaked & hidden windows sitting between host and overlay must NOT trigger Z-order churn.
+        var chain1=new Dictionary<IntPtr,IntPtr>{
+            {host,hiddenWnd},{hiddenWnd,cloakedUwp},{cloakedUwp,cloakedOtherDesktop},{cloakedOtherDesktop,overlay},{overlay,topmostTray}
+        };
+        var visible=new HashSet<IntPtr>{cloakedUwp,cloakedOtherDesktop,overlay,normalChrome,topmostTray};
+        var cloaked=new HashSet<IntPtr>{cloakedUwp,cloakedOtherDesktop};
+        var topmost=new HashSet<IntPtr>{topmostTray};
+        Func<Dictionary<IntPtr,IntPtr>,Func<IntPtr,IntPtr>> nav=map=>w=>{IntPtr n;return map.TryGetValue(w,out n)?n:IntPtr.Zero;};
+
+        bool already;
+        IntPtr res=Widget.SelectInsertAfter(host,overlay,false,nav(chain1),visible.Contains,topmost.Contains,cloaked.Contains,out already);
+        Check(already && res==IntPtr.Zero,
+            "cloaked/hidden windows between host and overlay still report alreadyPlaced=true");
+
+        // 2. Host is topmost non-topmost window, overlay is below host, only cloaked & topmost windows exist above host -> HWND_TOP (IntPtr.Zero), never topmostTray or cloakedUwp!
+        var chain2=new Dictionary<IntPtr,IntPtr>{
+            {host,cloakedUwp},{cloakedUwp,topmostTray}
+        };
+        res=Widget.SelectInsertAfter(host,overlay,false,nav(chain2),visible.Contains,topmost.Contains,cloaked.Contains,out already);
+        Check(!already && res==IntPtr.Zero,
+            "non-topmost host stops at topmost Z-band and skips cloaked windows instead of selecting them as insertAfter");
+
+        // 3. Background host covered by normal Chrome with cloaked UWP in between -> returns normalChrome.
+        var chain3=new Dictionary<IntPtr,IntPtr>{
+            {host,cloakedUwp},{cloakedUwp,normalChrome},{normalChrome,overlay},{overlay,topmostTray}
+        };
+        res=Widget.SelectInsertAfter(host,overlay,false,nav(chain3),visible.Contains,topmost.Contains,cloaked.Contains,out already);
+        Check(!already && res==normalChrome,
+            "overlay above a covering normal window drops behind that real normal window while ignoring cloaked UWP");
+
+        // 4. Overlay separated from host by >128 hidden windows (Win11 reality) is still found cleanly.
+        var chain4=new Dictionary<IntPtr,IntPtr>();
+        IntPtr cur=host;
+        for(int i=0;i<220;i++){
+            IntPtr h=new IntPtr(1000+i);
+            chain4[cur]=h;cur=h;
+        }
+        chain4[cur]=overlay;
+        res=Widget.SelectInsertAfter(host,overlay,false,nav(chain4),visible.Contains,topmost.Contains,cloaked.Contains,out already);
+        Check(already && res==IntPtr.Zero,
+            "Z-order scan handles >128 intervening hidden HWNDs without false truncation");
+
+        // 5. Topmost host still honors topmost neighbors and falls back to HWND_TOPMOST (-1).
+        var chain5=new Dictionary<IntPtr,IntPtr>{{host,cloakedUwp}};
+        res=Widget.SelectInsertAfter(host,overlay,true,nav(chain5),visible.Contains,topmost.Contains,cloaked.Contains,out already);
+        Check(!already && res==new IntPtr(-1),
+            "topmost host with only cloaked windows above returns HWND_TOPMOST");
+    }
+
     static void TestDarkTitleBarHelper(){
         bool dark;
         Check(!EditorWindow.ApplyDarkTitleBar(IntPtr.Zero,true),"ApplyDarkTitleBar guards null HWND");
         Check(!Widget.TryReadDarkFrame(IntPtr.Zero,out dark),"TryReadDarkFrame guards null HWND");
+        Check(EditorWindow.NeedsWin10TitleBarRepaint(17763) && EditorWindow.NeedsWin10TitleBarRepaint(19045),
+            "Windows 10 builds enable explicit non-client titlebar repaint");
+        Check(!EditorWindow.NeedsWin10TitleBarRepaint(22000) && !EditorWindow.NeedsWin10TitleBarRepaint(22631) && !EditorWindow.NeedsWin10TitleBarRepaint(26300),
+            "Windows 11 builds skip unnecessary titlebar repaint workaround");
+
+        // Verify Win10 host surface color fallback parser (6-digit, 3-digit, 8-digit, light vs dark, invalid).
+        Check(Widget.TryParseSurfaceDarkColor("{\"hubSurfaceBackgroundColor\":\"#1E1F20\"}",out dark) && dark,
+            "dark hex surface color resolves to dark theme");
+        Check(Widget.TryParseSurfaceDarkColor("{\"hubSurfaceBackgroundColor\": \"#FFFFFF\"}",out dark) && !dark,
+            "white hex surface color resolves to light theme");
+        Check(Widget.TryParseSurfaceDarkColor("{\"hubSurfaceBackgroundColor\":\"#111\"}",out dark) && dark,
+            "3-digit dark hex resolves cleanly");
+        Check(Widget.TryParseSurfaceDarkColor("{\"hubSurfaceBackgroundColor\":\"#F5F7FCFF\"}",out dark) && !dark,
+            "8-digit light hex resolves cleanly");
+        Check(!Widget.TryParseSurfaceDarkColor("{\"other\":\"#000000\"}",out dark),
+            "missing hubSurfaceBackgroundColor returns false so OS registry fallback takes over");
+
         var p=new HwndSourceParameters("qb-dark-frame-test");
         p.SetPosition(-8000,-8000);p.SetSize(200,120);p.WindowStyle=0x00CF0000;
+        bool isWin11=Environment.OSVersion.Version.Build>=22000;
         using(var win=new HwndSource(p)){
             Check(EditorWindow.ApplyDarkTitleBar(win.Handle,true),"ApplyDarkTitleBar succeeds on top-level HWND");
-            Check(Widget.TryReadDarkFrame(win.Handle,out dark) && dark,"TryReadDarkFrame reads dark frame=true");
+            bool readOn=Widget.TryReadDarkFrame(win.Handle,out dark);
+            Check(isWin11?(readOn && dark):(!readOn || dark),
+                "TryReadDarkFrame reads dark frame=true on Win11 and degrades cleanly on write-only Win10");
             Check(EditorWindow.ApplyDarkTitleBar(win.Handle,false),"ApplyDarkTitleBar toggles light titlebar");
-            Check(Widget.TryReadDarkFrame(win.Handle,out dark) && !dark,"TryReadDarkFrame reads dark frame=false");
+            bool readOff=Widget.TryReadDarkFrame(win.Handle,out dark);
+            Check(isWin11?(readOff && !dark):(!readOff || !dark),
+                "TryReadDarkFrame reads dark frame=false on Win11 and degrades cleanly on write-only Win10");
         }
     }
 
@@ -338,11 +458,12 @@ internal static class WindowsCompatAudit {
     internal static void Run(){
         TestProcessPathLookup();
         TestToastCandidateOrderAndFallback();
+        TestZOrderInsertAfterFiltering();
         TestMixedDpiCompensation();
         TestSoftwareRenderMode();
         TestDarkTitleBarHelper();
         TestPcmWavDirectImport();
         TestBoundedErrorLog();
-        Console.WriteLine("PASS windows compatibility audit (QueryFullProcessImageName, Win10 toast fallback, mixed-DPI compensation, software render toggle, DWM dark fallback, PCM WAV direct import, bounded error log)");
+        Console.WriteLine("PASS windows compatibility audit (QueryFullProcessImageName, Win10 toast+shortcut+WinRT isolation, Z-order cloaked/topmost filter, mixed-DPI compensation, software render toggle, DWM dark Win10/11 fallback, PCM WAV direct import, bounded error log)");
     }
 }

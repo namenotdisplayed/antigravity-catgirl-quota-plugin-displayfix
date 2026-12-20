@@ -1,0 +1,29 @@
+第三方游戏素材版权与免责声明（不适用 MIT 协议）
+Third-Party Game Asset Copyright Notice & Disclaimer (EXCLUDED from MIT License)
+================================================================================
+
+1. 不适用 MIT 开源协议 / EXCLUSION FROM MIT LICENSE
+   本仓库根目录的 MIT License 仅适用于本插件的原创源代码与构建脚本。
+   本目录（assets/skins/fam-crawler/）内的全部角色图像、精灵表帧、动画素材与角色设定
+   （「梵醺儿」，包括但不限于 idle.png、low.png、working.png、show_dance.png、
+   show_giggle.png）明确【不适用】MIT 开源协议，亦不包含在任何开源再许可授权范围内。
+
+   The MIT License at the root of this repository applies ONLY to the original
+   source code and build scripts of this plugin. ALL artwork, sprite sheets,
+   and animation frames in this directory (assets/skins/fam-crawler/) for the
+   character "梵醺儿" are STRICTLY EXCLUDED from the MIT License.
+
+2. 版权归属 / COPYRIGHT OWNERSHIP
+   「梵醺儿」角色形象及本目录内的原始美术／动画素材源自游戏《酒鬼女神的酒诡》，
+   其全部著作权、角色形象权及其他一切知识产权均归原游戏开发商与版权方所有。
+   本插件作者未声称拥有上述素材的任何权利，亦无权对其进行开源许可、商业授权或再许可。
+
+3. 使用限制 / USAGE RESTRICTIONS
+   - 本目录素材仅作为粉丝非商业交流与个人桌面挂件展示用途随附，与原游戏官方无任何关联。
+   - 严禁将本目录内的任何素材用于商业用途、盈利项目、付费分发、广告宣传或单独提取再分发。
+   - 任何下载、复制或继续分发本仓库的使用者须自行遵守适用法律法规，因违规使用第三方素材
+     产生的法律责任由使用者自行承担。
+
+4. 侵权即删承诺 / NOTICE AND TAKEDOWN
+   如原游戏版权方或相关权利人对本目录素材的存在有任何异议，请通过本仓库 GitHub Issues
+   或联系仓库维护者通知，我们在核实后将第一时间无条件彻底删除相关素材文件。

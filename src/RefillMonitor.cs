@@ -107,13 +107,14 @@ internal sealed class RefillMonitor {
         if(string.IsNullOrEmpty(statePath))return;
         string tmp=statePath+"."+Guid.NewGuid().ToString("N")+".tmp";
         try{
-            Directory.CreateDirectory(Path.GetDirectoryName(statePath));
+            string dir=Path.GetDirectoryName(statePath);
+            if(!string.IsNullOrEmpty(dir))Directory.CreateDirectory(dir);
             string json=new JavaScriptSerializer().Serialize(buckets.Values.ToList());
             try{
                 File.WriteAllText(tmp,json);
                 if(File.Exists(statePath))File.Replace(tmp,statePath,null);else File.Move(tmp,statePath);
-            }finally{if(File.Exists(tmp))File.Delete(tmp);}
-        }catch(IOException){}catch(UnauthorizedAccessException){}
+            }finally{try{if(File.Exists(tmp))File.Delete(tmp);}catch(IOException){}catch(UnauthorizedAccessException){}}
+        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}
     }
 
     internal List<RefillEvent> Observe(List<Quota.Group> groups,DateTimeOffset now){

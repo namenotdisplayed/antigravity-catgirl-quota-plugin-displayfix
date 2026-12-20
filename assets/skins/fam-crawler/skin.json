@@ -1,0 +1,18 @@
+{
+  "name": "梵醺儿",
+  "idle": "idle.png",
+  "frames": 6,
+  "fps": 24,
+  "working": "working.png",
+  "workingFrames": 24,
+  "workingFps": 24,
+  "low": "low.png",
+  "lowFrames": 6,
+  "patrol": true,
+  "patrolSpeed": 68,
+  "facesLeft": true,
+  "shows": [
+    { "id": "dance", "name": "动画1", "file": "show_dance.png", "frames": 12, "fps": 24, "scale": 1.70 },
+    { "id": "giggle", "name": "动画2", "file": "show_giggle.png", "frames": 23, "fps": 24, "scale": 1.75, "hitboxInset": 0.14 }
+  ]
+}

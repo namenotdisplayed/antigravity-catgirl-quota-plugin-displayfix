@@ -203,7 +203,12 @@ internal static class V07Audit {
                 var zoom=(Slider)typeof(SettingsWindow).GetField("zoomSlider",Private).GetValue(sw);
                 zoom.Value=125;
                 var wZoom=(Slider)type.GetField("zoomSlider",Private).GetValue(widget);
+                var zoomItem=(MenuItem)type.GetField("zoomMenuItem",Private).GetValue(widget);
+                Check(zoomItem!=null && menu.Items.Contains(zoomItem) && zoomItem.StaysOpenOnClick,
+                    "top-level right-click menu exposes stay-open 调整大小 slider item");
                 Check(Math.Abs(wZoom.Value-125)<0.1,"changing zoom inside SettingsWindow syncs Widget zoom");
+                wZoom.Value=140;
+                Check(Math.Abs(zoom.Value-140)<0.1,"changing top-level menu zoom slider syncs open SettingsWindow");
 
                 sw.Close();
                 Check(type.GetField("settingsWindow",Private).GetValue(widget)==null,"closing SettingsWindow clears reference");
@@ -968,6 +973,712 @@ internal static class V07Audit {
         }
     }
 
+    static void TestAnimatedPatrolSkin(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-patrol-skin-"+Guid.NewGuid().ToString("N"));
+        string skinsDir=System.IO.Path.Combine(dir,"skins");
+        string packDir=System.IO.Path.Combine(skinsDir,"fam-test");
+        Directory.CreateDirectory(packDir);
+        try{
+            // Create 3-frame horizontal sprite sheet (180x60 -> 3 cells of 60x60) with distinct colors per frame
+            WriteSpriteSheet(System.IO.Path.Combine(packDir,"idle.png"),60,60,new[]{
+                Color.FromRgb(235,110,145),Color.FromRgb(220,95,130),Color.FromRgb(205,80,115)
+            });
+            WriteSpriteSheet(System.IO.Path.Combine(packDir,"low.png"),50,60,new[]{
+                Color.FromRgb(160,80,100),Color.FromRgb(145,70,90),Color.FromRgb(130,60,80)
+            });
+            WriteSpriteSheet(System.IO.Path.Combine(packDir,"working.png"),54,60,new[]{
+                Color.FromRgb(250,150,180),Color.FromRgb(240,140,170),Color.FromRgb(230,130,160),Color.FromRgb(220,120,150)
+            });
+            WriteSpriteSheet(System.IO.Path.Combine(packDir,"show_dance.png"),90,60,new[]{
+                Color.FromRgb(255,120,170),Color.FromRgb(255,100,150),Color.FromRgb(255,80,130)
+            });
+            File.WriteAllText(System.IO.Path.Combine(packDir,"skin.json"),
+                "{\"name\":\"梵醺儿测试\",\"idle\":\"idle.png\",\"frames\":3,\"fps\":12,\"working\":\"working.png\",\"workingFrames\":4,\"workingFps\":8,\"low\":\"low.png\",\"lowFrames\":3,\"patrol\":true,\"patrolSpeed\":80,\"facesLeft\":true,\"shows\":[{\"id\":\"dance\",\"name\":\"醉酒摇摆舞\",\"file\":\"show_dance.png\",\"frames\":3,\"fps\":12,\"scale\":1.7,\"hitboxInset\":0.14},{\"id\":\"DANCE\",\"name\":\"重复ID\",\"file\":\"show_dance.png\",\"frames\":3,\"fps\":12}]}",
+                new System.Text.UTF8Encoding(false));
+
+            var loaded=CustomSkins.LoadAll(skinsDir);
+            Check(loaded.Count==1 && loaded[0].Patrol && loaded[0].IdleFrames==3 && loaded[0].WorkingFrames==4 && loaded[0].WorkingFps==8 && loaded[0].LowFrames==3 && loaded[0].FacesLeft && loaded[0].Shows!=null && loaded[0].Shows.Count==1 && Math.Abs(loaded[0].Shows[0].Scale-1.7)<0.001 && Math.Abs(loaded[0].Shows[0].HitboxInset-0.14)<0.001,
+                "CustomSkins.LoadAll parses animated patrol skin.json fields, deduplicates show IDs, and parses show scale & hitboxInset");
+            var materialized=CustomSkins.LoadSpriteFrames(loaded[0].IdlePath,loaded[0].IdleFrames);
+            var matBmp=materialized!=null && materialized.Length==3?materialized[0] as BitmapSource:null;
+            Check(matBmp!=null && matBmp.IsFrozen && !(matBmp is CroppedBitmap) && !(matBmp is TransformedBitmap) && Math.Abs(matBmp.DpiX-96)<0.1,
+                "LoadSpriteFrames materializes flat 96-DPI frozen bitmaps so raw strip is eligible for GC");
+            Check(CustomSkins.BuildThumbnailFromPath(loaded[0].IdlePath,loaded[0].IdleFrames)!=null,
+                "BuildThumbnailFromPath slices frame 0 cleanly for multi-frame sprite sheet");
+
+            using(var widget=new Widget(null,w=>null,System.IO.Path.Combine(dir,"appearance.txt"))){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var portrait=(Image)type.GetField("portrait",Private).GetValue(widget);
+                var patrolPause=(MenuItem)type.GetField("patrolPauseItem",Private).GetValue(widget);
+                var patrolSpeed=(MenuItem)type.GetField("patrolSpeedMenu",Private).GetValue(widget);
+                var miniPeek=(MenuItem)type.GetField("miniPeekItem",Private).GetValue(widget);
+
+                media.ReloadCustomSkins(skinsDir);
+                type.GetMethod("ApplyAppearance",Private).Invoke(widget,new object[]{loaded[0].Key});
+                Check(media.IsPatrolSkin && media.HasSpriteAnimation && media.SpriteAnimationFps==12,
+                    "selecting patrol skin activates patrol and 12fps sprite animation");
+                Check(portrait.CacheMode==null,
+                    "animated sprite skin disables BitmapCache to avoid 24fps offscreen render-target churn");
+                var sizeMenu=(ContextMenu)type.GetField("sizeMenu",Private).GetValue(widget);
+                Check(patrolSpeed.Items.Contains(patrolPause) && !sizeMenu.Items.Contains(patrolPause),
+                    "patrolPauseItem is nested inside patrolSpeedMenu instead of top-level context menu");
+                Check(patrolSpeed.Visibility==Visibility.Visible && miniPeek.Visibility==Visibility.Collapsed,
+                    "patrol context menu controls appear and miniPeek hides when patrol skin is active");
+                patrolPause.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Check((bool)type.GetField("patrolPaused",Private).GetValue(widget) && patrolPause.IsChecked,
+                    "clicking nested 暂停巡逻 pauses patrol");
+                var fastItem=(MenuItem)patrolSpeed.Items[4];
+                fastItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Check(!(bool)type.GetField("patrolPaused",Private).GetValue(widget) && !patrolPause.IsChecked && fastItem.IsChecked,
+                    "clicking a patrol speed while paused resumes patrol and checks selected speed");
+                ((MenuItem)patrolSpeed.Items[3]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+                var f0=portrait.Source;
+                media.AdvanceSpriteFrame();
+                var f1=portrait.Source;
+                Check(!ReferenceEquals(f0,f1),"AdvanceSpriteFrame cycles sprite frames");
+
+                media.SetLowWeekly(true);
+                var low0=portrait.Source;
+                Check(!ReferenceEquals(low0,f0) && !ReferenceEquals(low0,f1),"low weekly switches patrol skin to low.png frames");
+                media.SetLowWeekly(false);
+
+                // Working state switches to working.png frames at workingFps=8, and restores idle frames at 12fps on completion
+                widget.SetActiveTurnCount(1);
+                var work0=portrait.Source;
+                Check(media.IsWorking && media.HasWorkingSprite && media.SpriteAnimationFps==8 &&
+                    !ReferenceEquals(work0,f0) && !ReferenceEquals(work0,low0),
+                    "active agent turn switches patrol skin to working.png at workingFps");
+                media.AdvanceSpriteFrame();
+                Check(!ReferenceEquals(portrait.Source,work0),"AdvanceSpriteFrame cycles working.png frames");
+                widget.SetActiveTurnCount(0);
+                Check(!media.IsWorking && media.SpriteAnimationFps==12 && ReferenceEquals(portrait.Source,f0),
+                    "ending agent turn restores idle patrol frames and 12fps");
+
+                var showMenu=(MenuItem)type.GetField("showAnimMenu",Private).GetValue(widget);
+                var workBadge=(Border)type.GetField("workingBadge",Private).GetValue(widget);
+                Check(showMenu.Visibility==Visibility.Visible,"showAnimMenu appears when skin defines showcase animations");
+                widget.ChooseShowAnimation("dance");
+                var show0=portrait.Source;
+                Check(media.IsPlayingShow && media.ActiveShowId=="dance" && !ReferenceEquals(show0,f0) &&
+                      Math.Abs(media.ActiveShowScale-1.7)<0.001 && Math.Abs(media.ActiveShowAspect-1.5)<0.01 &&
+                      Math.Abs(media.ActiveShowHitboxInset-0.14)<0.001,
+                    "ChooseShowAnimation activates continuous scaled showcase loop with true aspect ratio and hitboxInset");
+
+                // End-to-end real HwndSource + Place(true) test:
+                // 1) Center position: full uncropped artwork overflows unclipped past inner button hitbox, outer strip is click-through.
+                // 2) Far-right edge: inner hitbox reaches right up to host border while overflowing hair clips cleanly to host rect.
+                var hostWin=new Window{Width=800,Height=600,Left=-32000,Top=-32000,WindowStyle=WindowStyle.None,ShowInTaskbar=false,ShowActivated=false};
+                hostWin.Show();
+                try{
+                    var hostHwnd=new System.Windows.Interop.WindowInteropHelper(hostWin).Handle;
+                    var btn=(Button)type.GetField("button",Private).GetValue(widget);
+                    var lay=(Canvas)type.GetField("layout",Private).GetValue(widget);
+                    var dockRef=(EdgeDock)type.GetField("dock",Private).GetValue(widget);
+                    widget.Attach(hostHwnd);
+                    dockRef.Restore("Bottom",0.5);
+                    type.GetMethod("Place",Private).Invoke(widget,new object[]{true});
+                    widget.UpdateLayout();
+                    double expectedVisualH=128*1.7;
+                    double expectedVisualW=expectedVisualH*1.5;
+                    double expectedInset=expectedVisualW*0.14;
+                    double expectedHitW=expectedVisualW-2*expectedInset;
+                    Check(Math.Abs(btn.Width-expectedHitW)<0.5 && Math.Abs(portrait.Width-expectedVisualW)<0.5 && Math.Abs(portrait.Margin.Left+expectedInset)<0.5,
+                        "Place(true) sets inner button hitbox width while keeping full uncropped portrait width via negative margin");
+                    double btnLeft=Canvas.GetLeft(btn),btnTop=Canvas.GetTop(btn);
+                    var hitOuter=lay.InputHitTest(new Point(btnLeft-expectedInset*0.5,btnTop+expectedVisualH*0.5));
+                    var hitInner=lay.InputHitTest(new Point(btnLeft+expectedHitW*0.5,btnTop+expectedVisualH*0.5)) as DependencyObject;
+                    Check(hitOuter==null && hitInner!=null && btn.IsAncestorOf(hitInner),
+                        "hitboxInset makes outer overflowing artwork click-through while inner arm-reach box stays clickable");
+                    var pBounds=portrait.TransformToAncestor(lay).TransformBounds(new Rect(0,0,portrait.ActualWidth,portrait.ActualHeight));
+                    Check(pBounds.Left<btnLeft-expectedInset*0.8 && pBounds.Right>btnLeft+expectedHitW+expectedInset*0.8,
+                        string.Format("portrait visual bounds overflow symmetrically past button hitbox (pBounds={0}, btnLeft={1}, hitW={2})",pBounds,btnLeft,expectedHitW));
+                    var rtb=new RenderTargetBitmap(Math.Max(1,(int)Math.Ceiling(lay.ActualWidth)),Math.Max(1,(int)Math.Ceiling(lay.ActualHeight)),96,96,PixelFormats.Pbgra32);
+                    rtb.Render(lay);
+                    byte[] outerPx=new byte[4];
+                    // Sample 8px outside the left button hitbox (solidly inside the overflowing artwork strip, > 8/90*visW ink edge)
+                    int sampleX=Math.Max(0,(int)Math.Round(btnLeft-8));
+                    int sampleY=Math.Max(0,(int)Math.Round(btnTop+expectedVisualH*0.5));
+                    rtb.CopyPixels(new Int32Rect(sampleX,sampleY,1,1),outerPx,4,0);
+                    Check(outerPx[3]>200,
+                        string.Format("full animation renders unclipped past button hitbox into the outer overflow area (alpha={0} at {1},{2}, pBounds={3}, lay={4}x{5})",
+                            outerPx[3],sampleX,sampleY,pBounds,lay.ActualWidth,lay.ActualHeight));
+
+                    // Dragged/docked all the way to right edge: inner hitbox sits 8px from host right border, HWND clips overflow strictly to client width
+                    dockRef.Restore("Bottom",1.0);
+                    type.GetMethod("Place",Private).Invoke(widget,new object[]{true});
+                    var atRight=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                    var clientSz=(Size)type.GetField("placedClient",Private).GetValue(widget);
+                    double boundsW=(double)type.GetField("placedBoundsWidth",Private).GetValue(widget);
+                    double mascotLocalX=(double)type.GetField("placedMascotLocalX",Private).GetValue(widget);
+                    Check(Math.Abs((atRight.X+btn.Width)-(clientSz.Width-8.0))<0.5,
+                        "right-edge position lets inner hitbox reach 8px from host border while outer hair overflows edge");
+                    Check((atRight.X-mascotLocalX)+boundsW<=clientSz.Width+0.5,
+                        "layered HWND bounds stay clipped strictly inside host client rect so overflow past edge is hidden");
+                }finally{
+                    type.GetMethod("HideChild",Private).Invoke(widget,null);
+                    var surf=(System.Windows.Interop.HwndSource)type.GetField("surface",Private).GetValue(widget);
+                    if(surf!=null)surf.Dispose();
+                    hostWin.Close();
+                }
+
+                media.SetPressed(true);
+                Check(ReferenceEquals(portrait.Source,show0),"pressing showcase skin without pressed.png keeps showcase frame without flashing idle");
+                media.SetPressed(false);
+                // Showcase loop pauses patrol in place until turned off, and does not show fake working badge when idle
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetMethod("UpdateBreathingVisual",Private).Invoke(widget,null);
+                Check(workBadge.Visibility==Visibility.Collapsed,"idle showcase loop does not display working badge");
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,600));
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(400,472));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.1);
+                Check(Math.Abs(((Point)type.GetField("mascotAt",Private).GetValue(widget)).X-400)<0.01,
+                    "active showcase animation pauses horizontal patrol in place");
+                widget.ChooseShowAnimation(null);
+                Check(!media.IsPlayingShow && Math.Abs(media.ActiveShowScale-1.0)<0.001 && media.ActiveShowAspect==0 && media.ActiveShowHitboxInset==0 && ReferenceEquals(portrait.Source,f0),
+                    "ChooseShowAnimation(null) stops showcase and restores normal patrol sprite, 1.0 scale and 0 hitboxInset");
+
+                // Patrol movement along bottom edge, instant brake on expanded bubble, edge turnaround
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,600));
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(400,472));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                type.GetField("patrolDir",Private).SetValue(widget,-1);
+                widget.StepPatrol(0.1);
+                var posAfter=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                Check(posAfter.X<395 && Math.Abs(posAfter.Y-472)<0.5,"StepPatrol glides horizontally along bottom edge with zero vertical bounce");
+
+                // Brake immediately when quota bubble is expanded
+                type.GetField("expanded",Private).SetValue(widget,true);
+                widget.StepPatrol(0.1);
+                var posBraked=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                Check(Math.Abs(posBraked.X-posAfter.X)<0.01,"expanding quota bubble brakes patrol immediately");
+                type.GetField("expanded",Private).SetValue(widget,false);
+
+                // Edge turnaround flips patrolDir from -1 to +1
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(10,472));
+                widget.StepPatrol(0.2);
+                Check((int)type.GetField("patrolDir",Private).GetValue(widget)==1,"hitting left edge reverses patrolDir to +1");
+
+                // Settings dock edge toggle attaches patrol skin to requested wall (4-edge support)
+                type.GetMethod("SetDockEdgeFromSettings",Private).Invoke(widget,new object[]{true});
+                var dockObj=(EdgeDock)type.GetField("dock",Private).GetValue(widget);
+                var edgeRot=(RotateTransform)type.GetField("patrolEdgeRotate",Private).GetValue(widget);
+                Check(dockObj.EdgeName=="Left" && Math.Abs(edgeRot.Angle-90.0)<0.01,
+                    "SetDockEdgeFromSettings attaches patrol skin to Left wall rotated +90 deg");
+
+                // Switching from patrol custom skin to Gemini while in crawler mode stays in built-in crawler mode
+                type.GetMethod("ApplyAppearance",Private).Invoke(widget,new object[]{"Gemini"});
+                Check(media.IsPatrolSkin && media.SpriteAnimationFps==12 && showMenu.Visibility==Visibility.Collapsed,
+                    "selecting Gemini in crawler mode switches to built-in 12fps Gemini crawler");
+
+                // Switching form back to good-girl disables patrol mode, restores miniPeek, BitmapCache, and resets wall rotation
+                widget.SwitchForm(false);
+                var edgeShift=(TranslateTransform)type.GetField("patrolEdgeShift",Private).GetValue(widget);
+                Check(!media.IsPatrolSkin && portrait.CacheMode!=null && patrolSpeed.Visibility==Visibility.Collapsed &&
+                      miniPeek.Visibility==Visibility.Visible && Math.Abs(edgeRot.Angle)<0.01 &&
+                      Math.Abs(edgeShift.X)<0.01 && Math.Abs(edgeShift.Y)<0.01,
+                    "switching back to good-girl form disables patrol mode, restores BitmapCache/miniPeek, and clears wall transform");
+            }
+        }finally{
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void TestCrawlerFormSwitch(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-form-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            // Verify AlertSettings.CrawlerMode persistence round-trip
+            string alertsFile=System.IO.Path.Combine(dir,"alerts.txt");
+            var aOut=new AlertSettings{CrawlerMode=true};
+            aOut.Save(alertsFile);
+            var aIn=AlertSettings.Load(alertsFile);
+            Check(aIn.CrawlerMode,"AlertSettings persists crawlerMode=1");
+            aOut.CrawlerMode=false;
+            aOut.Save(alertsFile);
+            Check(!AlertSettings.Load(alertsFile).CrawlerMode,"AlertSettings persists crawlerMode=0");
+
+            // Create both a patrol skin (Fam-like) and a static good-girl custom skin
+            string skinsDir=System.IO.Path.Combine(dir,"skins");
+            string famDir=System.IO.Path.Combine(skinsDir,"fam-crawler");
+            Directory.CreateDirectory(famDir);
+            WriteSpriteSheet(System.IO.Path.Combine(famDir,"idle.png"),64,48,new[]{Colors.HotPink,Colors.DeepPink,Colors.Pink});
+            File.WriteAllText(System.IO.Path.Combine(famDir,"skin.json"),
+                "{\"name\":\"梵醺儿\",\"idle\":\"idle.png\",\"frames\":3,\"fps\":12,\"patrol\":true,\"facesLeft\":true}",
+                new System.Text.UTF8Encoding(false));
+
+            string staticDir=System.IO.Path.Combine(skinsDir,"my-static");
+            Directory.CreateDirectory(staticDir);
+            WriteSpriteSheet(System.IO.Path.Combine(staticDir,"idle.png"),64,64,new[]{Colors.SkyBlue});
+            File.WriteAllText(System.IO.Path.Combine(staticDir,"skin.json"),
+                "{\"name\":\"普通静态皮\",\"idle\":\"idle.png\",\"frames\":1,\"patrol\":false}",
+                new System.Text.UTF8Encoding(false));
+
+            string appearancePath=System.IO.Path.Combine(dir,"appearance.txt");
+            using(var widget=new Widget("Local\\QBFormTest_"+Guid.NewGuid().ToString("N"),h=>null,appearancePath)){
+                var type=typeof(Widget);
+                var sizeMenu=(ContextMenu)type.GetField("sizeMenu",Private).GetValue(widget);
+                var formMenu=(MenuItem)type.GetField("formMenu",Private).GetValue(widget);
+                var appearanceMenu=(MenuItem)type.GetField("appearanceMenu",Private).GetValue(widget);
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var portrait=(Image)type.GetField("portrait",Private).GetValue(widget);
+
+                // Top item of context menu MUST be 切换形态 with 好女孩 & ！？区区？！
+                Check(ReferenceEquals(sizeMenu.Items[0],formMenu),"切换形态 is the very first item in the right-click context menu");
+                Check(formMenu.Items.Count==2 && (string)((MenuItem)formMenu.Items[0]).Header=="好女孩" && (string)((MenuItem)formMenu.Items[1]).Header=="！？区区？！",
+                    "切换形态 contains 好女孩 and ！？区区？！");
+
+                // Bundled assets\skins\fam-crawler loads automatically when user skinsDir is empty,
+                // and is cleanly overridden without duplication when user skinsDir provides same ID.
+                media.ReloadCustomSkins(null);
+                var bundledFam=media.CustomSkinList.FirstOrDefault(s=>s.Id=="fam-crawler");
+                Check(bundledFam!=null && bundledFam.IsBundled && bundledFam.Name=="梵醺儿" && bundledFam.Patrol && bundledFam.Shows.Count==2,
+                    "bundled assets\\skins\\fam-crawler loads automatically with IsBundled=true and 2 shows");
+
+                media.ReloadCustomSkins(skinsDir);
+                Check(media.CustomSkinList.Count(s=>s.Id=="fam-crawler")==1 && !media.CustomSkinList.Single(s=>s.Id=="fam-crawler").IsBundled,
+                    "user skinsDir fam-crawler cleanly overrides bundled pack without duplicate entries");
+                type.GetMethod("RebuildAppearanceMenu",Private).Invoke(widget,null);
+
+                Func<List<string>> menuHeaders=()=>{
+                    var list=new List<string>();
+                    foreach(var entry in appearanceMenu.Items){
+                        var mi=entry as MenuItem;
+                        if(mi!=null)list.Add((string)mi.Header);
+                    }
+                    return list;
+                };
+
+                // Good-girl form shows original catgirls + Claude娘 + static custom skin, hides patrol Fam skin
+                var goodHeaders=menuHeaders();
+                Check(goodHeaders.Contains("Gemini") && goodHeaders.Contains("Claude娘") && goodHeaders.Contains("普通静态皮"),
+                    "good-girl form lists original catgirls, Claude娘, and static custom skin");
+                Check(!goodHeaders.Contains("梵醺儿"),"good-girl form hides patrol Fam skin");
+
+                // Switch to crawler form: shows only Gemini built-in crawler + Fam, hides Hydrogen/Carbon/Argon/Claude娘 and static custom skin
+                widget.SwitchForm(true);
+                var crawlerHeaders=menuHeaders();
+                Check(crawlerHeaders.Contains("跟随模型") && crawlerHeaders.Contains("Gemini") && crawlerHeaders.Contains("梵醺儿"),
+                    "crawler form lists Gemini crawler and Fam");
+                Check(!crawlerHeaders.Contains("Hydrogen") && !crawlerHeaders.Contains("Carbon") && !crawlerHeaders.Contains("Argon") &&
+                      !crawlerHeaders.Contains("Claude娘") && !crawlerHeaders.Contains("普通静态皮"),
+                    "crawler form hides shelved catgirl crawlers, Claude娘, and static non-patrol skins");
+
+                // Verify all models load Gemini's 3-frame 12fps left-facing patrol crawler cleanly and advance frames
+                ImageSource gemCrawler0=null;
+                foreach(string model in new[]{"Gemini","Hydrogen","Carbon","Argon","Claude"}){
+                    widget.SetSelectedModel(model);
+                    Check(media.IsPatrolSkin && media.PatrolFacesLeft && media.SpriteAnimationFps==12 && media.HasSpriteAnimation,
+                        model+" in crawler mode uses 12fps left-facing Gemini crawler patrol");
+                    var s0=portrait.Source;
+                    Check(s0!=null,model+" crawler loads artwork");
+                    if(gemCrawler0==null)gemCrawler0=s0;
+                    media.AdvanceSpriteFrame();
+                    Check(!ReferenceEquals(s0,portrait.Source),model+" crawler advances across distinct frames");
+                }
+
+                // Switching Gemini (crawler) -> good-girl preserves Gemini in good-girl form
+                type.GetMethod("ChooseAppearance",Private).Invoke(widget,new object[]{"Gemini"});
+                Check(media.IsPatrolSkin,"pinned Gemini in crawler mode is patrol");
+                widget.SwitchForm(false);
+                Check(!media.IsPatrolSkin && (string)type.GetField("pinnedName",Private).GetValue(widget)=="Gemini",
+                    "switching from Gemini crawler to good-girl preserves Gemini");
+
+                // Selecting Argon in good-girl -> switching to crawler resets cleanly to auto (Gemini crawler)
+                type.GetMethod("ChooseAppearance",Private).Invoke(widget,new object[]{"Argon"});
+                Check(!media.IsPatrolSkin,"pinned Argon in good-girl mode is static");
+                widget.SwitchForm(true);
+                Check(media.IsPatrolSkin && type.GetField("pinnedName",Private).GetValue(widget)==null,
+                    "switching from Argon good-girl to crawler resets to Gemini crawler");
+
+                // Selecting Fam -> switching to good-girl resets cleanly to 跟随模型 (null) in good-girl form,
+                // and switching back to crawler reuses cached custom skin thumbnail (zero redundant disk decode)
+                Func<ImageSource> findFamIcon=()=>{
+                    foreach(var entry in appearanceMenu.Items){
+                        var mi=entry as MenuItem;
+                        if(mi!=null && Equals(mi.Header,"梵醺儿")){
+                            var img=mi.Icon as Image;
+                            if(img!=null)return img.Source;
+                        }
+                    }
+                    return null;
+                };
+                var famThumbBefore=findFamIcon();
+                Check(famThumbBefore!=null,"custom skin menu thumbnail is created and cached");
+                type.GetMethod("ChooseAppearance",Private).Invoke(widget,new object[]{"custom:fam-crawler"});
+                Check(media.IsPatrolSkin,"Fam patrol active in crawler mode");
+                widget.SwitchForm(false);
+                Check(!media.IsPatrolSkin && type.GetField("pinnedName",Private).GetValue(widget)==null,
+                    "switching from Fam to good-girl returns to original auto-model catgirl");
+                widget.SwitchForm(true);
+                Check(ReferenceEquals(famThumbBefore,findFamIcon()),
+                    "toggling forms reuses cached custom skin thumbnail without re-decoding PNG from disk");
+                widget.SwitchForm(false);
+            }
+        }finally{
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void WriteSpriteSheet(string path,int cellW,int cellH,Color[] colors){
+        int w=cellW*colors.Length,h=cellH;
+        byte[] px=new byte[w*h*4];
+        for(int i=0;i<colors.Length;i++){
+            var c=colors[i];
+            for(int y=8;y<h-4;y++){
+                for(int x=8;x<cellW-8;x++){
+                    int o=(y*w+(i*cellW+x))*4;
+                    px[o]=c.B;px[o+1]=c.G;px[o+2]=c.R;px[o+3]=255;
+                }
+            }
+        }
+        var bmp=BitmapSource.Create(w,h,96,96,PixelFormats.Bgra32,null,px,w*4);
+        var enc=new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(bmp));
+        using(var fs=File.Create(path))enc.Save(fs);
+    }
+
+    static void TestCrawlerFourEdgePatrol(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-4edge-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            string appearancePath=System.IO.Path.Combine(dir,"appearance.txt");
+            using(var widget=new Widget("Local\\QB4EdgeTest_"+Guid.NewGuid().ToString("N"),h=>null,appearancePath)){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var media=(MascotMedia)type.GetField("media",Private).GetValue(widget);
+                var dock=(EdgeDock)type.GetField("dock",Private).GetValue(widget);
+                var portrait=(Image)type.GetField("portrait",Private).GetValue(widget);
+                var btn=(Button)type.GetField("button",Private).GetValue(widget);
+                var lay=(Canvas)type.GetField("layout",Private).GetValue(widget);
+                var facing=(ScaleTransform)type.GetField("portraitFacing",Private).GetValue(widget);
+                var edgeRot=(RotateTransform)type.GetField("patrolEdgeRotate",Private).GetValue(widget);
+                var edgeShift=(TranslateTransform)type.GetField("patrolEdgeShift",Private).GetValue(widget);
+                var patrolEdgeMenu=(MenuItem)type.GetField("patrolEdgeMenu",Private).GetValue(widget);
+                var patrolFacingMethod=type.GetMethod("PatrolFacingScale",Private);
+
+                // Good-girl mode hides patrolEdgeMenu and leaves wall transform identity
+                Check(patrolEdgeMenu.Visibility==Visibility.Collapsed && Math.Abs(edgeRot.Angle)<0.01,
+                    "patrolEdgeMenu hidden and wall transform identity in good-girl mode");
+
+                // Switch to built-in Gemini crawler mode
+                widget.SwitchForm(true);
+                Check(media.IsPatrolSkin && media.PatrolFacesLeft && patrolEdgeMenu.Visibility==Visibility.Visible && patrolEdgeMenu.Items.Count==6,
+                    "crawler mode reveals 附着边缘 submenu with nested perimeter loop + separator + 4 edges");
+
+                // 1) SnapToEdge snaps to all 4 walls with exact wall rotation
+                var travel=new Rect(8,8,654,456);
+                widget.SnapToEdge(new Point(320,8),travel);
+                Check(dock.EdgeName=="Top" && Math.Abs(edgeRot.Angle-180.0)<0.01,"SnapToEdge top attaches to Top (180 deg)");
+                widget.SnapToEdge(new Point(8,220),travel);
+                Check(dock.EdgeName=="Left" && Math.Abs(edgeRot.Angle-90.0)<0.01,"SnapToEdge left attaches to Left (+90 deg)");
+                widget.SnapToEdge(new Point(662,220),travel);
+                Check(dock.EdgeName=="Right" && Math.Abs(edgeRot.Angle+90.0)<0.01,"SnapToEdge right attaches to Right (-90 deg)");
+                widget.SnapToEdge(new Point(320,464),travel);
+                Check(dock.EdgeName=="Bottom" && Math.Abs(edgeRot.Angle)<0.01,"SnapToEdge bottom attaches to Bottom (0 deg)");
+
+                // 2) Verify all 8 edge x direction combinations for PatrolFacingScale (left-facing sprite)
+                var expectedFacing=new[]{
+                    Tuple.Create("Bottom",-1, 1.0),Tuple.Create("Bottom", 1,-1.0),
+                    Tuple.Create("Top",   -1,-1.0),Tuple.Create("Top",    1, 1.0),
+                    Tuple.Create("Left",  -1, 1.0),Tuple.Create("Left",   1,-1.0),
+                    Tuple.Create("Right", -1,-1.0),Tuple.Create("Right",  1, 1.0)
+                };
+                foreach(var c in expectedFacing){
+                    dock.Restore(c.Item1,0.5);
+                    type.GetField("patrolDir",Private).SetValue(widget,c.Item2);
+                    double actual=(double)patrolFacingMethod.Invoke(widget,null);
+                    Check(Math.Abs(actual-c.Item3)<0.001,
+                        string.Format("PatrolFacingScale({0}, dir={1}) expected {2} got {3}",c.Item1,c.Item2,c.Item3,actual));
+                }
+
+                // 3) Verify StepPatrol horizontal crawling on Top and vertical crawling on Left & Right with turnaround
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,600));
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+
+                // Top edge horizontal crawl + left corner turnaround
+                dock.Restore("Top",0.5);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(340,0));
+                type.GetField("patrolDir",Private).SetValue(widget,-1);
+                widget.StepPatrol(0.1);
+                var topPos=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                Check(dock.EdgeName=="Top" && topPos.X<339 && Math.Abs(topPos.Y)<0.01,
+                    "StepPatrol on Top moves horizontally flush at Y=0");
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(9,0));
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Top" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 && Math.Abs(facing.ScaleX-1.0)<0.01,
+                    "StepPatrol on Top reverses at left end and flips facing to +1");
+
+                // Left edge vertical crawl + top/bottom turnaround
+                dock.Restore("Left",0.5);
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(0,240));
+                type.GetField("patrolDir",Private).SetValue(widget,-1);
+                widget.StepPatrol(0.1);
+                var leftPos=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                Check(dock.EdgeName=="Left" && Math.Abs(leftPos.X)<0.01 && leftPos.Y<239,
+                    "StepPatrol on Left moves vertically up flush at X=0");
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(0,9));
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Left" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "StepPatrol on Left reverses at top end to crawl down with ScaleX=-1");
+
+                // Right edge vertical crawl + bottom turnaround
+                dock.Restore("Right",0.5);
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(670,240));
+                type.GetField("patrolDir",Private).SetValue(widget,1);
+                widget.StepPatrol(0.1);
+                var rightPos=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                Check(dock.EdgeName=="Right" && Math.Abs(rightPos.X-670)<0.01 && rightPos.Y>241,
+                    "StepPatrol on Right moves vertically down flush at X=client.Width-130");
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(670,461));
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Right" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "StepPatrol on Right reverses at bottom end to crawl up with ScaleX=-1");
+
+                // 4) Real HwndSource + Place(true) sub-pixel wall-flush verification across all 4 walls
+                var hostWin=new Window{Width=800,Height=600,Left=-32000,Top=-32000,WindowStyle=WindowStyle.None,ShowInTaskbar=false,ShowActivated=false};
+                hostWin.Show();
+                try{
+                    var hostHwnd=new System.Windows.Interop.WindowInteropHelper(hostWin).Handle;
+                    widget.Attach(hostHwnd);
+                    type.GetMethod("Place",Private).Invoke(widget,new object[]{true});
+
+                    // Top wall: feet flush at y=0, rotated 180 deg, bubble tail points up (TopLeft)
+                    ((MenuItem)patrolEdgeMenu.Items[3]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); // 顶边
+                    widget.UpdateLayout();
+                    var atTop=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                    var topTail=(EdgeDock.BubbleTail)type.GetField("bubbleTail",Private).GetValue(widget);
+                    var pTop=portrait.TransformToAncestor(lay).TransformBounds(new Rect(0,0,portrait.ActualWidth,portrait.ActualHeight));
+                    Check(dock.EdgeName=="Top" && Math.Abs(atTop.Y)<0.5 && Math.Abs(edgeRot.Angle-180.0)<0.01 &&
+                          Math.Abs(pTop.Top-Canvas.GetTop(btn))<0.5 && topTail==EdgeDock.BubbleTail.TopLeft &&
+                          ((MenuItem)patrolEdgeMenu.Items[3]).IsChecked,
+                        string.Format("Top wall Place(true) aligns sprite flush at y=0 (atTop={0}, pTop={1}, btnTop={2}, tail={3})",atTop,pTop,Canvas.GetTop(btn),topTail));
+
+                    // Left wall: feet flush at x=0, square 130x130 hitbox, rotated +90 deg
+                    ((MenuItem)patrolEdgeMenu.Items[4]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); // 左边
+                    widget.UpdateLayout();
+                    var atLeft=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                    var pLeft=portrait.TransformToAncestor(lay).TransformBounds(new Rect(0,0,portrait.ActualWidth,portrait.ActualHeight));
+                    Check(dock.EdgeName=="Left" && Math.Abs(atLeft.X)<0.5 && Math.Abs(btn.Width-btn.Height)<0.5 &&
+                          Math.Abs(edgeRot.Angle-90.0)<0.01 && Math.Abs(pLeft.Left-Canvas.GetLeft(btn))<0.5 &&
+                          ((MenuItem)patrolEdgeMenu.Items[4]).IsChecked,
+                        string.Format("Left wall Place(true) aligns sprite flush at x=0 (atLeft={0}, pLeft={1}, btnLeft={2})",atLeft,pLeft,Canvas.GetLeft(btn)));
+
+                    // Right wall: feet flush at x=client.Width, square 130x130 hitbox, rotated -90 deg
+                    ((MenuItem)patrolEdgeMenu.Items[5]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); // 右边
+                    widget.UpdateLayout();
+                    var atRight=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                    var clientSz=(Size)type.GetField("placedClient",Private).GetValue(widget);
+                    var pRight=portrait.TransformToAncestor(lay).TransformBounds(new Rect(0,0,portrait.ActualWidth,portrait.ActualHeight));
+                    Check(dock.EdgeName=="Right" && Math.Abs((atRight.X+btn.Width)-clientSz.Width)<0.5 &&
+                          Math.Abs(btn.Width-btn.Height)<0.5 && Math.Abs(edgeRot.Angle+90.0)<0.01 &&
+                          Math.Abs(pRight.Right-(Canvas.GetLeft(btn)+btn.Width))<0.5 &&
+                          ((MenuItem)patrolEdgeMenu.Items[5]).IsChecked,
+                        string.Format("Right wall Place(true) aligns sprite flush at x=client.Width (atRight={0}, pRight={1}, btnRight={2})",atRight,pRight,Canvas.GetLeft(btn)+btn.Width));
+
+                    // Mid-drag unrotates upright (0 deg) while carried
+                    type.GetField("dragging",Private).SetValue(widget,true);
+                    type.GetMethod("Place",Private).Invoke(widget,new object[]{false});
+                    Check(Math.Abs(edgeRot.Angle)<0.01 && Math.Abs(edgeShift.X)<0.01 && Math.Abs(edgeShift.Y)<0.01,
+                        "dragging crawler unrotates upright (0 deg)");
+                    type.GetField("dragging",Private).SetValue(widget,false);
+
+                    // Bottom wall: feet flush at y=client.Height, rotated 0 deg
+                    ((MenuItem)patrolEdgeMenu.Items[2]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); // 底边
+                    widget.UpdateLayout();
+                    var atBottom=(Point)type.GetField("mascotAt",Private).GetValue(widget);
+                    var pBottom=portrait.TransformToAncestor(lay).TransformBounds(new Rect(0,0,portrait.ActualWidth,portrait.ActualHeight));
+                    Check(dock.EdgeName=="Bottom" && Math.Abs((atBottom.Y+btn.Height)-clientSz.Height)<0.5 &&
+                          Math.Abs(edgeRot.Angle)<0.01 && Math.Abs(pBottom.Bottom-(Canvas.GetTop(btn)+btn.Height))<0.5 &&
+                          ((MenuItem)patrolEdgeMenu.Items[2]).IsChecked,
+                        string.Format("Bottom wall Place(true) aligns sprite flush at y=client.Height (atBottom={0}, pBottom={1})",atBottom,pBottom));
+
+                    // Persist Top edge to layout.txt and verify restart preserves Top instead of resetting to Bottom
+                    type.GetMethod("LoadLayout",Private).Invoke(widget,null);
+                    widget.SetDockEdge("Top");
+                    type.GetMethod("SaveLayout",Private).Invoke(widget,null);
+                }finally{
+                    type.GetMethod("HideChild",Private).Invoke(widget,null);
+                    var surf=(System.Windows.Interop.HwndSource)type.GetField("surface",Private).GetValue(widget);
+                    if(surf!=null)surf.Dispose();
+                    hostWin.Close();
+                }
+            }
+
+            // Fresh instance loads saved layout + crawlerMode=1 and preserves Top edge
+            using(var restored=new Widget("Local\\QB4EdgeRestore_"+Guid.NewGuid().ToString("N"),h=>null,appearancePath)){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(restored)).Stop();
+                type.GetMethod("LoadAlerts",Private).Invoke(restored,null);
+                type.GetMethod("LoadLayout",Private).Invoke(restored,null);
+                type.GetMethod("LoadAppearance",Private).Invoke(restored,null);
+                var rDock=(EdgeDock)type.GetField("dock",Private).GetValue(restored);
+                var rRot=(RotateTransform)type.GetField("patrolEdgeRotate",Private).GetValue(restored);
+                Check(rDock.EdgeName=="Top" && Math.Abs(rRot.Angle-180.0)<0.01,
+                    string.Format("restarting in crawler mode preserves persisted Top wall instead of resetting to Bottom (edge={0}, angle={1})",rDock.EdgeName,rRot.Angle));
+            }
+        }finally{
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
+    static void TestCrawlerPerimeterLoop(){
+        string dir=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"qb-loop-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try{
+            string alertsFile=System.IO.Path.Combine(dir,"alerts.txt");
+            Check(!new AlertSettings().PatrolLoop,"PatrolLoop defaults to false");
+            var aOut=new AlertSettings{CrawlerMode=true,PatrolLoop=true};
+            aOut.Save(alertsFile);
+            Check(AlertSettings.Load(alertsFile).PatrolLoop,"AlertSettings persists patrolLoop=1");
+            aOut.PatrolLoop=false;
+            aOut.Save(alertsFile);
+            Check(!AlertSettings.Load(alertsFile).PatrolLoop,"AlertSettings persists patrolLoop=0");
+
+            string appearancePath=System.IO.Path.Combine(dir,"appearance.txt");
+            using(var widget=new Widget("Local\\QBLoop_"+Guid.NewGuid().ToString("N"),h=>null,appearancePath)){
+                var type=typeof(Widget);
+                ((DispatcherTimer)type.GetField("tick",Private).GetValue(widget)).Stop();
+                var sizeMenu=(ContextMenu)type.GetField("sizeMenu",Private).GetValue(widget);
+                var edgeMenu=(MenuItem)type.GetField("patrolEdgeMenu",Private).GetValue(widget);
+                var loopItem=(MenuItem)type.GetField("patrolLoopItem",Private).GetValue(widget);
+                var pauseItem=(MenuItem)type.GetField("patrolPauseItem",Private).GetValue(widget);
+                var dock=(EdgeDock)type.GetField("dock",Private).GetValue(widget);
+                var facing=(ScaleTransform)type.GetField("portraitFacing",Private).GetValue(widget);
+                var edgeRot=(RotateTransform)type.GetField("patrolEdgeRotate",Private).GetValue(widget);
+
+                // Nested inside 附着边缘 instead of top-level context menu; defaults unchecked
+                Check(edgeMenu.Items.Contains(loopItem) && !sizeMenu.Items.Contains(loopItem),
+                    "绕窗口整圈爬行 is nested inside 附着边缘 instead of top-level context menu");
+                Check(edgeMenu.Visibility==Visibility.Collapsed && !loopItem.IsChecked,
+                    "附着边缘 submenu is hidden in good-girl mode and 绕窗口整圈爬行 defaults unchecked");
+
+                // Visible in crawler mode, still unchecked by default
+                widget.SwitchForm(true);
+                Check(edgeMenu.Visibility==Visibility.Visible && !loopItem.IsChecked,
+                    "附着边缘 submenu appears in crawler mode and 绕窗口整圈爬行 stays unchecked by default");
+
+                // Enabling loop while paused automatically resumes patrol, unchecks single edges, and persists patrolLoop=1
+                pauseItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Check((bool)type.GetField("patrolPaused",Private).GetValue(widget),"patrol paused before enabling loop");
+                loopItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Check(!(bool)type.GetField("patrolPaused",Private).GetValue(widget) && !pauseItem.IsChecked && loopItem.IsChecked &&
+                      !((MenuItem)edgeMenu.Items[2]).IsChecked,
+                    "enabling nested 绕窗口整圈爬行 resumes patrol, checks loop item and unchecks single edges");
+                Check(AlertSettings.Load(alertsFile).PatrolLoop,"enabling 绕窗口整圈爬行 persists patrolLoop=1");
+
+                // Set up headless 800x600 geometry and verify full 4-corner CLOCKWISE loop (Bottom->Left->Top->Right->Bottom)
+                type.GetField("shown",Private).SetValue(widget,true);
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,600));
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+
+                // 1) Bottom moving left -> hits bottom-left -> climbs UP Left wall (90 deg, ScaleX=+1)
+                dock.Restore("Bottom",0.0);
+                type.GetField("patrolDir",Private).SetValue(widget,-1);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(10,472));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Left" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1 &&
+                      Math.Abs(edgeRot.Angle-90.0)<0.01 && Math.Abs(facing.ScaleX-1.0)<0.01,
+                    "CW corner 1: Bottom-left turns onto Left wall climbing up (90 deg, ScaleX=+1)");
+
+                // 2) Left moving up -> hits top-left -> crawls RIGHT on Top wall (180 deg, ScaleX=+1)
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(0,10));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Top" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 &&
+                      Math.Abs(edgeRot.Angle-180.0)<0.01 && Math.Abs(facing.ScaleX-1.0)<0.01,
+                    "CW corner 2: Top-left turns onto Top wall crawling right (180 deg, ScaleX=+1)");
+
+                // 3) Top moving right -> hits top-right -> climbs DOWN Right wall (-90 deg, ScaleX=+1)
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(660,0));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Right" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 &&
+                      Math.Abs(edgeRot.Angle+90.0)<0.01 && Math.Abs(facing.ScaleX-1.0)<0.01,
+                    "CW corner 3: Top-right turns onto Right wall climbing down (-90 deg, ScaleX=+1)");
+
+                // 4) Right moving down -> hits bottom-right -> crawls LEFT on Bottom wall (0 deg, ScaleX=+1)
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(670,460));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Bottom" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1 &&
+                      Math.Abs(edgeRot.Angle)<0.01 && Math.Abs(facing.ScaleX-1.0)<0.01,
+                    "CW corner 4: Bottom-right completes full CW loop back onto Bottom crawling left (0 deg, ScaleX=+1)");
+
+                // Verify full 4-corner COUNTER-CLOCKWISE loop (Bottom->Right->Top->Left->Bottom, ScaleX=-1 throughout)
+                dock.Restore("Bottom",1.0);
+                type.GetField("patrolDir",Private).SetValue(widget,1);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(660,472));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Right" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1 &&
+                      Math.Abs(edgeRot.Angle+90.0)<0.01 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "CCW corner 1: Bottom-right turns onto Right wall climbing up (-90 deg, ScaleX=-1)");
+
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(670,10));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Top" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1 &&
+                      Math.Abs(edgeRot.Angle-180.0)<0.01 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "CCW corner 2: Top-right turns onto Top wall crawling left (180 deg, ScaleX=-1)");
+
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(10,0));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Left" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 &&
+                      Math.Abs(edgeRot.Angle-90.0)<0.01 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "CCW corner 3: Top-left turns onto Left wall climbing down (90 deg, ScaleX=-1)");
+
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(0,460));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Bottom" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1 &&
+                      Math.Abs(edgeRot.Angle)<0.01 && Math.Abs(facing.ScaleX+1.0)<0.01,
+                    "CCW corner 4: Bottom-left completes full CCW loop back onto Bottom crawling right (0 deg, ScaleX=-1)");
+
+                // Tiny-height window: perimeter loop safely falls back to bouncing on Bottom when vertical wall has <=1px travel
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,130));
+                dock.Restore("Bottom",0.0);
+                type.GetField("patrolDir",Private).SetValue(widget,-1);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(10,2));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Bottom" && (int)type.GetField("patrolDir",Private).GetValue(widget)==1,
+                    "perimeter loop safely bounces on horizontal edge when perpendicular vertical wall has no travel room");
+                type.GetField("placedClient",Private).SetValue(widget,new Size(800,600));
+
+                // Picking an explicit single edge while looping exits perimeter loop and restores single-edge bounce
+                ((MenuItem)edgeMenu.Items[2]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)); // 底边
+                Check(!loopItem.IsChecked && ((MenuItem)edgeMenu.Items[2]).IsChecked && !AlertSettings.Load(alertsFile).PatrolLoop,
+                    "selecting a specific edge exits 绕窗口整圈爬行 and checks that edge");
+                type.GetField("placedZoom",Private).SetValue(widget,1.0);
+                type.GetField("patrolDir",Private).SetValue(widget,1);
+                type.GetField("mascotAt",Private).SetValue(widget,new Point(660,472));
+                type.GetField("patrolResumeAt",Private).SetValue(widget,TimeSpan.Zero);
+                widget.StepPatrol(0.2);
+                Check(dock.EdgeName=="Bottom" && (int)type.GetField("patrolDir",Private).GetValue(widget)==-1,
+                    "exiting 绕窗口整圈爬行 restores single-edge bounce turnaround");
+
+                // Switching back to good-girl mode hides 附着边缘 submenu
+                widget.SwitchForm(false);
+                Check(edgeMenu.Visibility==Visibility.Collapsed,"switching to good-girl mode hides 附着边缘 submenu");
+            }
+        }finally{
+            if(Directory.Exists(dir))Directory.Delete(dir,true);
+        }
+    }
+
     internal static void Run(){
         TestCustomSkinsAutoCropAndLifecycle();
         TestMultiSessionAndBoard();
@@ -979,6 +1690,10 @@ internal static class V07Audit {
         TestSubagentDoesNotPoisonParallel();
         TestSecondAuditHardening();
         TestMicroAnimationsAndDoze();
-        Console.WriteLine("PASS v0.8.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency, cancel self-healing, weekly reset alert, low-weekly derp, subagent isolation, audit hardening, micro-animations & SettingsWindow");
+        TestAnimatedPatrolSkin();
+        TestCrawlerFormSwitch();
+        TestCrawlerFourEdgePatrol();
+        TestCrawlerPerimeterLoop();
+        Console.WriteLine("PASS v0.8.0 custom skins auto-Alpha crop, bottom-ear mini peek, multi-session concurrency, cancel self-healing, weekly reset alert, low-weekly derp, subagent isolation, audit hardening, micro-animations, patrol skins, crawler form switch, 4-edge crawler patrol, perimeter loop & SettingsWindow");
     }
 }

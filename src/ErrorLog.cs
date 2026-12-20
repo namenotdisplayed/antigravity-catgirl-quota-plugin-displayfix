@@ -9,18 +9,20 @@ using System.Text.RegularExpressions;
 internal static class ErrorLog {
     internal const int MaxFileBytes=128*1024; // 128 KB active + 128 KB .1 backup = 256 KB hard cap
     internal const int MaxEntryChars=2048;
+    internal const int MaxSummaryChars=512;
+    static readonly Encoding Utf8NoBom=new UTF8Encoding(false);
     internal static readonly TimeSpan RepeatCooldown=TimeSpan.FromSeconds(60);
     internal static readonly string DefaultPath=Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"QuotaBuddy","error.log");
     static readonly string UserProfileDir=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)??"";
     static readonly Regex SecretPattern=new Regex(
-        @"(?i)(Bearer\s+[A-Za-z0-9\-._~+/]+=*|(?:csrf[_-]?token|authorization|cookie)\s*[:=]\s*[^\s;,&""']+)",
+        @"(?i)(Bearer\s+[A-Za-z0-9\-._~+/]+=*|(?:authorization|cookie)\s*[:=]\s*[^\r\n]+|""?csrf[_-]?token""?\s*[:=]\s*""?[^\s;,&""'}]+""?)",
         RegexOptions.Compiled);
 
     static readonly object Sync=new object();
     static readonly Dictionary<string,EntryThrottle> Throttles=new Dictionary<string,EntryThrottle>(StringComparer.Ordinal);
     static string activePath=DefaultPath;
-    static string appVersion="0.8.3";
+    static string appVersion="0.8.5";
     static bool headerWritten;
 
     sealed class EntryThrottle {
@@ -63,6 +65,9 @@ internal static class ErrorLog {
         string clean=SecretPattern.Replace(text,"[REDACTED]");
         if(!string.IsNullOrEmpty(UserProfileDir) && UserProfileDir.Length>3){
             clean=ReplaceIgnoreCase(clean,UserProfileDir,"%USERPROFILE%");
+            string escaped=UserProfileDir.Replace("\\","\\\\");
+            if(!string.Equals(escaped,UserProfileDir,StringComparison.Ordinal))
+                clean=ReplaceIgnoreCase(clean,escaped,"%USERPROFILE%");
         }
         return clean;
     }
@@ -84,7 +89,9 @@ internal static class ErrorLog {
 
     static void WriteInternal(string source,string summary,string detail,DateTime utcNow,bool bypassCooldown){
         string tag=string.IsNullOrWhiteSpace(source)?"App":source.Trim();
+        if(tag.Length>64)tag=tag.Substring(0,64);
         string cleanSummary=Sanitize(summary).Replace("\r"," ").Replace("\n"," ");
+        if(cleanSummary.Length>MaxSummaryChars)cleanSummary=cleanSummary.Substring(0,MaxSummaryChars)+"...(truncated)";
         string key=tag+"|"+cleanSummary;
         lock(Sync){
             try{
@@ -123,7 +130,7 @@ internal static class ErrorLog {
                     if(cleanDetail.Length>MaxEntryChars)cleanDetail=cleanDetail.Substring(0,MaxEntryChars)+"...(truncated)";
                     sb.Append(cleanDetail).Append("\r\n");
                 }
-                File.AppendAllText(activePath,sb.ToString(),Encoding.UTF8);
+                File.AppendAllText(activePath,sb.ToString(),Utf8NoBom);
                 RotateIfNeeded(activePath);
             }catch(IOException){}
             catch(UnauthorizedAccessException){}
@@ -138,6 +145,7 @@ internal static class ErrorLog {
             string backup=path+".1";
             if(File.Exists(backup))File.Delete(backup);
             File.Move(path,backup);
+            headerWritten=false;
         }catch(IOException){}
         catch(UnauthorizedAccessException){}
     }

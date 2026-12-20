@@ -208,7 +208,7 @@ internal sealed class UsageWindow : EditorWindow {
 
     Button MakeRangeButton(string text,UsageHistory.RangeKind kind){
         var button=new Button{Content=text,Padding=new Thickness(10,4,10,4),Margin=new Thickness(6,0,0,0),MinHeight=28};
-        button.Click+=(s,e)=>{activeRange=kind;RenderSummary();};
+        button.Click+=(s,e)=>{if(activeRange==kind)return;activeRange=kind;RenderSummary();};
         return button;
     }
 
@@ -249,16 +249,23 @@ internal sealed class UsageWindow : EditorWindow {
             try{
                 var info=new System.IO.FileInfo(historyPath);
                 if(info.Exists){mtime=info.LastWriteTimeUtc;len=info.Length;}
-            }catch(System.IO.IOException){}catch(UnauthorizedAccessException){}
+            }catch(System.IO.IOException){}
+            catch(UnauthorizedAccessException){}
+            catch(ArgumentException){}
+            catch(NotSupportedException){}
         }
         if(!force && hasLoadedOnce && mtime==loadedMtime && len==loadedLength && DateTime.Now.Date==lastToday)return;
+        List<UsageHistory.Entry> loaded;
+        if(!UsageHistory.TryLoad(historyPath,out loaded))return;
         loadedMtime=mtime;loadedLength=len;hasLoadedOnce=true;
-        cachedEntries=UsageHistory.Load(historyPath);
+        cachedEntries=loaded;
         RenderSummary();
     }
 
     static string FormatSignedSpend(decimal value){
-        return value>0m?"-"+UsageHistory.FormatPercent(value):"0%";
+        if(value<=0m)return "0%";
+        string fmt=UsageHistory.FormatPercent(value);
+        return fmt.StartsWith("<",StringComparison.Ordinal)?fmt:"-"+fmt;
     }
 
     void RenderSummary(){
@@ -316,7 +323,7 @@ internal sealed class UsageWindow : EditorWindow {
             decimal v=trendWeekly?d.WeeklyUsed:d.FiveHourUsed;
             if(v>maxVal)maxVal=v;
         }
-        trendPeak.Text=maxVal>0m?"单日峰值 -"+UsageHistory.FormatPercent(maxVal):"近 7 天暂无扣减";
+        trendPeak.Text=maxVal>0m?"单日峰值 "+FormatSignedSpend(maxVal):"近 7 天暂无扣减";
         string todayInkKey=trendWeekly?"MenuAccent":"UsageSpendInk";
 
         foreach(var d in summary.DailyTrend){
@@ -336,7 +343,7 @@ internal sealed class UsageWindow : EditorWindow {
 
             if(val>0m){
                 var topVal=new TextBlock{
-                    Text="-"+UsageHistory.FormatPercent(val),
+                    Text=FormatSignedSpend(val),
                     FontSize=9.5,FontFamily=BalanceCard.NumberFont,
                     HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Bottom
                 };
@@ -403,15 +410,15 @@ internal sealed class UsageWindow : EditorWindow {
             bool weeklyOnly=m.FiveHourUsed<=0m && m.WeeklyUsed>0m;
             bool hasSpend=m.FiveHourUsed>0m || m.WeeklyUsed>0m;
             var spend=new TextBlock{
-                Text=m.FiveHourUsed>0m?"-"+UsageHistory.FormatPercent(m.FiveHourUsed):(weeklyOnly?"周 -"+UsageHistory.FormatPercent(m.WeeklyUsed):"0%"),
+                Text=m.FiveHourUsed>0m?FormatSignedSpend(m.FiveHourUsed):(weeklyOnly?"周 "+FormatSignedSpend(m.WeeklyUsed):"0%"),
                 FontSize=12.5,FontWeight=FontWeights.Bold,FontFamily=BalanceCard.NumberFont
             };
             if(!SystemParameters.HighContrast){
                 spend.SetResourceReference(TextBlock.ForegroundProperty,hasSpend?"UsageSpendInk":"MenuInk");
             }
             string detail=string.Format(CultureInfo.InvariantCulture,"  {0} 轮",m.Turns);
-            if(m.AvgFiveHour>0m)detail+=" · 均 -"+UsageHistory.FormatPercent(m.AvgFiveHour);
-            if(!weeklyOnly && m.WeeklyUsed>0m)detail+=" · 周 -"+UsageHistory.FormatPercent(m.WeeklyUsed);
+            if(m.AvgFiveHour>0m)detail+=" · 均 "+FormatSignedSpend(m.AvgFiveHour);
+            if(!weeklyOnly && m.WeeklyUsed>0m)detail+=" · 周 "+FormatSignedSpend(m.WeeklyUsed);
             var meta=new TextBlock{Text=detail,FontSize=11,VerticalAlignment=VerticalAlignment.Center};
             ApplyMuted(meta);
             rightStack.Children.Add(spend);
@@ -482,25 +489,27 @@ internal sealed class UsageWindow : EditorWindow {
                     ?local.ToString("HH:mm",CultureInfo.InvariantCulture)
                     :local.ToString("MM/dd HH:mm",CultureInfo.InvariantCulture);
             }
-            var left=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+            var left=new DockPanel{VerticalAlignment=VerticalAlignment.Center,LastChildFill=true,Margin=new Thickness(0,0,8,0)};
             var timeBlock=new TextBlock{
                 Text=timeText,FontSize=11.5,FontFamily=BalanceCard.NumberFont,
                 MinWidth=activeRange==UsageHistory.RangeKind.Today?42:76,VerticalAlignment=VerticalAlignment.Center
             };
             ApplyMuted(timeBlock);
+            DockPanel.SetDock(timeBlock,Dock.Left);
             left.Children.Add(timeBlock);
 
-            string modelLabel=string.IsNullOrWhiteSpace(entry.Model)?"未知模型":entry.Model;
-            left.Children.Add(new TextBlock{
-                Text=modelLabel,FontSize=12,FontWeight=FontWeights.SemiBold,
-                Margin=new Thickness(6,0,6,0),MaxWidth=185,
-                TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center
-            });
             if(!string.IsNullOrWhiteSpace(entry.SessionId)){
                 var sid=new TextBlock{Text="#"+entry.SessionId,FontSize=10.5,VerticalAlignment=VerticalAlignment.Center};
                 ApplyMuted(sid);
+                DockPanel.SetDock(sid,Dock.Right);
                 left.Children.Add(sid);
             }
+            string modelLabel=string.IsNullOrWhiteSpace(entry.Model)?"未知模型":entry.Model;
+            left.Children.Add(new TextBlock{
+                Text=modelLabel,FontSize=12,FontWeight=FontWeights.SemiBold,
+                Margin=new Thickness(6,0,6,0),
+                TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center
+            });
             row.Children.Add(left);
             recentList.Children.Add(row);
         }
@@ -518,7 +527,7 @@ internal sealed class UsageWindow : EditorWindow {
                 rendered++;
                 string tag=d.PeriodCode==(int)Quota.Period.FiveHours?"5h":d.PeriodCode==(int)Quota.Period.Weekly?"周":(d.Label??"");
                 if(Quota.IsThirdPartyBucket(d.Group,d.Id,d.Label))tag="3P "+tag;
-                string val=d.Percent?"-"+UsageHistory.FormatPercent(d.Used):"-"+d.Used.ToString("G29",CultureInfo.InvariantCulture);
+                string val=d.Percent?FormatSignedSpend(d.Used):"-"+d.Used.ToString("G29",CultureInfo.InvariantCulture);
                 var tb=new TextBlock{
                     Text=tag+" "+val,
                     FontSize=12,FontFamily=BalanceCard.NumberFont,
@@ -547,11 +556,16 @@ internal sealed class UsageWindow : EditorWindow {
         return panel;
     }
 
-    void ClearHistory(){
+    async void ClearHistory(){
         if(cachedEntries.Count==0)return;
         var answer=MessageBox.Show(this,"确定清空所有本地配额消耗历史记录吗？此操作无法撤销。",Title,MessageBoxButton.YesNo,MessageBoxImage.Warning);
         if(answer!=MessageBoxResult.Yes)return;
-        if(!UsageHistory.Clear(historyPath)){
+        clearBtn.IsEnabled=false;
+        string target=historyPath;
+        bool ok=await System.Threading.Tasks.Task.Run(()=>UsageHistory.Clear(target));
+        if(!IsLoaded)return;
+        if(!ok){
+            clearBtn.IsEnabled=cachedEntries.Count>0;
             MessageBox.Show(this,"清空失败，请检查本地历史文件是否被占用后重试。",Title,MessageBoxButton.OK,MessageBoxImage.Warning);
             return;
         }

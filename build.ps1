@@ -7,5 +7,6 @@ $refs += @('System.Runtime.dll','System.Runtime.InteropServices.WindowsRuntime.d
 $refs += @('Windows.Foundation','Windows.Storage','Windows.Media','Windows.System','Windows.Data','Windows.UI') | ForEach-Object { '/r:' + (Join-Path $env:WINDIR ("System32/WinMetadata/$_.winmd")) }
 if($CompilerReferences){return $refs}
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-& (Join-Path $fx 'csc.exe') /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ ('/win32manifest:' + (Join-Path $PSScriptRoot 'src\app.manifest')) ('/out:' + (Join-Path $out 'QuotaBuddy.exe')) ('/resource:'+(Join-Path $PSScriptRoot 'src/WidgetMenu.xaml')+',WidgetMenu.xaml') @refs (Get-ChildItem "$PSScriptRoot\src\*.cs").FullName
+$srcFiles = (Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs').FullName
+& (Join-Path $fx 'csc.exe') /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ ('/win32manifest:' + (Join-Path $PSScriptRoot 'src\app.manifest')) ('/out:' + (Join-Path $out 'QuotaBuddy.exe')) ('/resource:'+(Join-Path $PSScriptRoot 'src/WidgetMenu.xaml')+',WidgetMenu.xaml') @refs $srcFiles
 if ($LASTEXITCODE) {throw "Compilation failed ($LASTEXITCODE)"}

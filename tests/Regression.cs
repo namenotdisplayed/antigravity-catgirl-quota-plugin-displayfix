@@ -479,7 +479,7 @@ class Regression {
                     var bmp=img==null?null:img.Source as System.Windows.Media.Imaging.BitmapSource;
                     Check(bmp!=null && bmp.PixelWidth==36 && bmp.PixelHeight==36,"appearance submenu items use compact 36x36 rasterized avatar icons");
                 }
-                Check(menu.Items.OfType<Separator>().Count()==2,"context menu includes section dividers");
+                Check(menu.Items.OfType<Separator>().Count()==3,"context menu includes section dividers");
                 if(!System.Windows.SystemParameters.HighContrast){
                     var check=(System.Windows.Shapes.Path)choice.Template.FindName("Check",choice);
                     Check(check.IsVisible==choice.IsChecked && check.Stroke!=null && choice.Foreground!=null,"submenu selection and theme resolve inside popup");

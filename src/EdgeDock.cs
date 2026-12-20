@@ -57,7 +57,11 @@ internal sealed class EdgeDock {
     }
     internal Point PlaceBubble(Point p,Size client,Size mascot,Size bubble,out BubbleTail tail) {
         tail=BubbleTail.Original;
-        if(!IsLeft)return Bubble(p,client,mascot,bubble);
+        if(!IsLeft){
+            var pos=Bubble(p,client,mascot,bubble);
+            if(edge==Edge.Top && pos.Y>=p.Y+mascot.Height-0.5)tail=BubbleTail.TopLeft;
+            return pos;
+        }
 
         var limits=new Rect(0,0,Math.Max(0,client.Width-bubble.Width),Math.Max(0,client.Height-bubble.Height));
         double above=p.Y,below=client.Height-p.Y-mascot.Height;

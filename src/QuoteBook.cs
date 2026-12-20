@@ -55,14 +55,20 @@ internal sealed class QuoteBook {
     }
     internal void Save(string[] updated){
         if(path!=null){
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string dir=Path.GetDirectoryName(path);
+            if(!string.IsNullOrEmpty(dir))Directory.CreateDirectory(dir);
             string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
             try{
                 File.WriteAllLines(temp,updated);
                 if(File.Exists(path))File.Replace(temp,path,null);
                 else File.Move(temp,path);
-                if(!File.Exists(path+".v2"))File.WriteAllText(path+".v2",string.Empty);
-            }finally{if(File.Exists(temp))File.Delete(temp);}
+            }finally{
+                try{if(File.Exists(temp))File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}
+            }
+            lines=updated;
+            try{if(!File.Exists(path+".v2"))File.WriteAllText(path+".v2",string.Empty);}
+            catch(IOException){}catch(UnauthorizedAccessException){}
+            return;
         }
         lines=updated;
     }

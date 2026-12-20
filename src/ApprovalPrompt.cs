@@ -20,29 +20,36 @@ internal static class ApprovalPrompt {
         string label=Shortcut.Replace((name??"").Trim(),"").Trim();
         return Allow.Contains(label)?1:Deny.Contains(label)?-1:0;
     }
+    static bool IsValidRect(System.Windows.Rect r){
+        return !r.IsEmpty && r.Width>0 && r.Height>0 &&
+               !double.IsNaN(r.Left) && !double.IsInfinity(r.Left) &&
+               !double.IsNaN(r.Top) && !double.IsInfinity(r.Top);
+    }
     static bool SamePrompt(AutomationElement yes,AutomationElement no,AutomationElement root){
-        var a=yes.Cached.BoundingRectangle;var b=no.Cached.BoundingRectangle;
-        double dx=Math.Max(a.Left-b.Right,b.Left-a.Right),dy=Math.Max(a.Top-b.Bottom,b.Top-a.Bottom);
-        if(dx>Math.Max(a.Height,b.Height)*7 || dy>Math.Max(a.Height,b.Height))return false;
-        var walker=TreeWalker.ControlViewWalker;
-        var allowParent=walker.GetParent(yes);
-        var denyParent=walker.GetParent(no);
-        if(allowParent==null || denyParent==null)return false;
-        if(Automation.Compare(allowParent,denyParent))return true;
+        try{
+            var a=yes.Cached.BoundingRectangle;var b=no.Cached.BoundingRectangle;
+            double dx=Math.Max(a.Left-b.Right,b.Left-a.Right),dy=Math.Max(a.Top-b.Bottom,b.Top-a.Bottom);
+            if(dx>Math.Max(a.Height,b.Height)*7 || dy>Math.Max(a.Height,b.Height))return false;
+            var walker=TreeWalker.ControlViewWalker;
+            var allowParent=walker.GetParent(yes);
+            var denyParent=walker.GetParent(no);
+            if(allowParent==null || denyParent==null)return false;
+            if(Automation.Compare(allowParent,denyParent))return true;
 
-        // Electron often wraps a split Allow button in one more group than Deny.
-        var parents=new List<AutomationElement>(3);
-        for(int depth=1;allowParent!=null && depth<=3;depth++){
-            if(Automation.Compare(allowParent,root) || allowParent.Current.ControlType==ControlType.Document)break;
-            parents.Add(allowParent);
-            if(depth<3)allowParent=walker.GetParent(allowParent);
-        }
-        if(parents.Count==0)return false;
-        for(int depth=1;denyParent!=null && depth<=3;depth++){
-            if(Automation.Compare(denyParent,root) || denyParent.Current.ControlType==ControlType.Document)break;
-            if(parents.Exists(p=>Automation.Compare(p,denyParent)))return true;
-            if(depth<3)denyParent=walker.GetParent(denyParent);
-        }
+            // Electron often wraps a split Allow button in one more group than Deny.
+            var parents=new List<AutomationElement>(3);
+            for(int depth=1;allowParent!=null && depth<=3;depth++){
+                if(Automation.Compare(allowParent,root) || allowParent.Current.ControlType==ControlType.Document)break;
+                parents.Add(allowParent);
+                if(depth<3)allowParent=walker.GetParent(allowParent);
+            }
+            if(parents.Count==0)return false;
+            for(int depth=1;denyParent!=null && depth<=3;depth++){
+                if(Automation.Compare(denyParent,root) || denyParent.Current.ControlType==ControlType.Document)break;
+                if(parents.Exists(p=>Automation.Compare(p,denyParent)))return true;
+                if(depth<3)denyParent=walker.GetParent(denyParent);
+            }
+        }catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
         return false;
     }
     internal sealed class WindowState {
@@ -65,7 +72,7 @@ internal static class ApprovalPrompt {
             if(found==null)return state;
             foreach(AutomationElement button in found){
                 var props=button.Cached;
-                if(props.IsOffscreen || !props.IsEnabled || props.BoundingRectangle.IsEmpty)continue;
+                if(props.IsOffscreen || !props.IsEnabled || !IsValidRect(props.BoundingRectangle))continue;
                 string model=ModelSelectorEvents.ModelName(props.Name);
                 if(model!=null)state.Model=model;
                 int kind=ActionKind(props.Name);

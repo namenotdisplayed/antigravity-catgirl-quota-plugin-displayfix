@@ -17,6 +17,7 @@ internal sealed class SoundClip {
 
 internal sealed class CustomSounds {
     readonly string folder;
+    readonly SemaphoreSlim saveGate=new SemaphoreSlim(1,1);
     internal bool Enabled {get;private set;}
     internal SoundClip Press {get;private set;}
     internal SoundClip Release {get;private set;}
@@ -27,13 +28,19 @@ internal sealed class CustomSounds {
         bool safeToClean=false;
         try{
             var rows=File.ReadAllLines(Path.Combine(folder,"settings.txt"));
-            Enabled=rows.Length==5 && rows[0]=="custom";
-            Press=Enabled?ReadSlot(rows[1],rows[2]):null;
-            Release=Enabled?ReadSlot(rows[3],rows[4]):null;
-            safeToClean=true;
+            if(rows.Length==5){
+                Enabled=rows[0]=="custom";
+                Press=Enabled?ReadSlot(rows[1],rows[2]):null;
+                Release=Enabled?ReadSlot(rows[3],rows[4]):null;
+                safeToClean=true;
+            }else{
+                Enabled=false;Press=null;Release=null;
+                ErrorLog.Write("CustomSounds.Load","settings.txt malformed ("+rows.Length+" lines); skipped orphan cleanup");
+            }
         }catch(FileNotFoundException){Enabled=false;Press=null;Release=null;safeToClean=true;}
         catch(DirectoryNotFoundException){Enabled=false;Press=null;Release=null;}
-        catch(IOException){}catch(UnauthorizedAccessException){}
+        catch(IOException ex){ErrorLog.Write("CustomSounds.Load",ex);}
+        catch(UnauthorizedAccessException ex){ErrorLog.Write("CustomSounds.Load",ex);}
         if(safeToClean)CleanupOrphans();
     }
     void CleanupOrphans(){
@@ -61,31 +68,41 @@ internal sealed class CustomSounds {
         try{File.Delete(file);}catch(IOException){}catch(UnauthorizedAccessException){}
     }
     internal async Task SaveAsync(bool enabled,SoundClip press,SoundClip release,CancellationToken cancel){
-        Directory.CreateDirectory(folder);
-        var created=new List<string>();
-        var manifest=Path.Combine(folder,"settings.txt");
-        var temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
+        if(string.IsNullOrWhiteSpace(folder))throw new InvalidOperationException("音效目录不可用。");
+        await saveGate.WaitAsync(cancel);
         try{
-            SoundClip down=null,up=null;
-            if(enabled){
-                down=await Import(press,created,cancel);
-                up=SameFile(press,release)?down:await Import(release,created,cancel);
+            Directory.CreateDirectory(folder);
+            var created=new List<string>();
+            var manifest=Path.Combine(folder,"settings.txt");
+            var temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
+            try{
+                SoundClip down=null,up=null;
+                if(enabled){
+                    down=await Import(press,created,cancel);
+                    up=SameFile(press,release)?down:await Import(release,created,cancel);
+                }
+                cancel.ThrowIfCancellationRequested();
+                File.WriteAllLines(temp,new[]{enabled?"custom":"default",down==null?"":Path.GetFileName(down.Path),down==null?"":down.Name,
+                    up==null?"":Path.GetFileName(up.Path),up==null?"":up.Name});
+                if(File.Exists(manifest))File.Replace(temp,manifest,null);else File.Move(temp,manifest);
+                created.Clear();
+                var oldPress=Press;var oldRelease=Release;
+                Enabled=enabled;Press=down;Release=up;
+                foreach(var old in new[]{oldPress,oldRelease}){
+                    if(old!=null && !SameFile(old,down) && !SameFile(old,up))DeleteImported(old.Path);
+                }
+                CleanupOrphans();
+            }finally{
+                DeleteImported(temp);
+                foreach(var file in created)DeleteImported(file);
             }
-            cancel.ThrowIfCancellationRequested();
-            File.WriteAllLines(temp,new[]{enabled?"custom":"default",down==null?"":Path.GetFileName(down.Path),down==null?"":down.Name,
-                up==null?"":Path.GetFileName(up.Path),up==null?"":up.Name});
-            if(File.Exists(manifest))File.Replace(temp,manifest,null);else File.Move(temp,manifest);
-            created.Clear();
-            var oldPress=Press;var oldRelease=Release;
-            Enabled=enabled;Press=down;Release=up;
-            foreach(var old in new[]{oldPress,oldRelease}){
-                if(old!=null && !SameFile(old,down) && !SameFile(old,up))DeleteImported(old.Path);
-            }
-            CleanupOrphans();
-        }finally{
-            DeleteImported(temp);
-            foreach(var file in created)DeleteImported(file);
-        }
+        }finally{saveGate.Release();}
+    }
+    static void ClearReadOnly(string path){
+        try{
+            var attrs=File.GetAttributes(path);
+            if((attrs & System.IO.FileAttributes.ReadOnly)!=0)File.SetAttributes(path,attrs & ~System.IO.FileAttributes.ReadOnly);
+        }catch(IOException){}catch(UnauthorizedAccessException){}
     }
     static bool SameFile(SoundClip first,SoundClip second){
         return first!=null && second!=null && string.Equals(first.Path,second.Path,StringComparison.OrdinalIgnoreCase);
@@ -171,12 +188,13 @@ internal sealed class CustomSounds {
         var operation=job.TranscodeAsync();
         var completion=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         operation.Completed=(op,status)=>{
+            if(status==AsyncStatus.Canceled){completion.TrySetCanceled(cancel);return;}
             try{op.GetResults();completion.TrySetResult(true);}catch(Exception e){completion.TrySetException(e);}
         };
-        using(cancel.Register(operation.Cancel)){await completion.Task;}
+        using(cancel.Register(()=>{try{operation.Cancel();}catch(Exception){}})){await completion.Task;}
     }
     async Task<SoundClip> Import(SoundClip clip,List<string> created,CancellationToken cancel){
-        if(clip==null || SameFile(clip,Press) || SameFile(clip,Release))return clip;
+        if(clip==null || ((SameFile(clip,Press) || SameFile(clip,Release)) && File.Exists(clip.Path)))return clip;
         cancel.ThrowIfCancellationRequested();
         string fullSource=Path.GetFullPath(clip.Path);
         if(!File.Exists(fullSource))throw new FileNotFoundException("找不到指定的音频文件。",fullSource);
@@ -188,6 +206,7 @@ internal sealed class CustomSounds {
             // Already matches GestureOutput's 48kHz/16-bit/stereo PCM fast path: skip WinRT MediaTranscoder
             // so Windows N/KN/LTSC editions without Media Feature Pack import cleanly with zero overhead.
             File.Copy(fullSource,path,true);
+            ClearReadOnly(path);
             return new SoundClip(path,clip.Name);
         }
         using(File.Create(path)){}
@@ -198,10 +217,12 @@ internal sealed class CustomSounds {
             return new SoundClip(path,clip.Name);
         }catch(OperationCanceledException){throw;}
         catch(Exception e){
+            if(cancel.IsCancellationRequested)throw new OperationCanceledException(cancel);
             if(isValidPcmWav){
                 // Media Foundation unavailable (e.g. Windows N/KN/LTSC): fall back to direct PCM WAV copy
                 // which GestureOutput plays via winmm.dll.
                 File.Copy(fullSource,path,true);
+                ClearReadOnly(path);
                 return new SoundClip(path,clip.Name);
             }
             if(IsMissingMediaRuntime(e))

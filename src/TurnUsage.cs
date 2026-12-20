@@ -339,7 +339,7 @@ internal static class TurnUsage {
             if(firstInvocation && TryIntField(meta,"initialNumSteps",0,out step) && step>=0)startStep=step;
             string reason=Quota.Text(meta,"terminationReason");
             bool canceled=end && IsTerminalCancelReason(reason);
-            bool idle=!end || canceled || (meta.ContainsKey("fullyIdle")
+            bool idle=!end || canceled || ((meta.ContainsKey("fullyIdle") && meta["fullyIdle"]!=null)
                 ?!Equals(meta["fullyIdle"],false)
                 :!(meta.ContainsKey("terminationReason") || meta.ContainsKey("executionNum")));
             string modelName=null;
@@ -360,12 +360,25 @@ internal static class TurnUsage {
             return true;
         });
     }
+    static string ReadTextShared(string path){
+        for(int attempt=0;attempt<3;attempt++){
+            try{
+                using(var fs=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                using(var sr=new StreamReader(fs,System.Text.Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }catch(IOException){
+                if(attempt==2)throw;
+                System.Threading.Thread.Sleep(10);
+            }
+        }
+        return null;
+    }
     static void Write(string path,string contents){
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
         try{
             File.WriteAllText(tmp,contents);
             if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
-        }finally{if(File.Exists(tmp))File.Delete(tmp);}
+        }finally{try{if(File.Exists(tmp))File.Delete(tmp);}catch(IOException){}catch(UnauthorizedAccessException){}}
     }
     static bool AlreadyHandled(Turn turn,bool end,bool idle,int startStep,bool firstInvocation){
         if(turn==null)return false;
@@ -374,7 +387,11 @@ internal static class TurnUsage {
         return !firstInvocation || startStep<0 || turn.StartStep==startStep;
     }
     static Turn ReadTurn(string path,JavaScriptSerializer json){
-        string contents=File.ReadAllText(path);
+        string contents;
+        try{contents=ReadTextShared(path);}
+        catch(IOException){return null;}
+        catch(UnauthorizedAccessException){return null;}
+        if(contents==null)return null;
         try{return json.Deserialize<Turn>(contents);}
         catch(ArgumentException){return null;}
         catch(InvalidOperationException){return null;}
@@ -418,10 +435,14 @@ internal static class TurnUsage {
                 :new Turn{StartStep=startStep,ServerPid=serverPid};
             bool unknownPeer=false;
             var corruptCutoff=now.Subtract(PeerActiveWindow);
+            var activeScanCutoff=now.Subtract(WaitingActiveWindow);
             foreach(var other in Directory.EnumerateFiles(folder,"*.turn")){
                 if(string.Equals(other,path,StringComparison.OrdinalIgnoreCase) || !StateName.IsMatch(Path.GetFileName(other)))continue;
-                var peerMtime=File.GetLastWriteTimeUtc(other);
-                if(peerMtime<cutoff)continue;
+                DateTime peerMtime;
+                try{peerMtime=File.GetLastWriteTimeUtc(other);}
+                catch(IOException){continue;}
+                catch(UnauthorizedAccessException){continue;}
+                if(peerMtime<activeScanCutoff)continue;
                 var peer=ReadTurn(other,json);
                 if(peer==null){
                     if(peerMtime>=corruptCutoff)unknownPeer=true;
@@ -523,22 +544,24 @@ internal static class TurnUsage {
             int resolvedPid=currentServerPid;
             foreach(string path in Directory.EnumerateFiles(folder,"*.turn")){
                 if(!StateName.IsMatch(Path.GetFileName(path)))continue;
-                var mtime=File.GetLastWriteTimeUtc(path);
-                if(mtime<maxCutoff)continue;
-                if(json==null)json=new JavaScriptSerializer();
-                var turn=ReadTurn(path,json);
-                if(turn==null || turn.Closed)continue;
-                if(turn.ServerPid>0 && resolvedPid<0)resolvedPid=resolveServerPid!=null?resolveServerPid():CurrentServerPid(true);
-                if(!IsTurnActive(turn,mtime,utcNow,resolvedPid>0?resolvedPid:0))continue;
-                Guid convId;
-                if(probeConversation!=null && TryParseTurnId(path,out convId)){
-                    var info=probeConversation(convId);
-                    if(ShouldAutoCloseByServerInfo(turn,mtime,utcNow,info)){
-                        TryCloseStaleTurn(path,mtime,json,false);
-                        continue;
+                try{
+                    var mtime=File.GetLastWriteTimeUtc(path);
+                    if(mtime<maxCutoff)continue;
+                    if(json==null)json=new JavaScriptSerializer();
+                    var turn=ReadTurn(path,json);
+                    if(turn==null || turn.Closed)continue;
+                    if(turn.ServerPid>0 && resolvedPid<0)resolvedPid=resolveServerPid!=null?resolveServerPid():CurrentServerPid(true);
+                    if(!IsTurnActive(turn,mtime,utcNow,resolvedPid>0?resolvedPid:0))continue;
+                    Guid convId;
+                    if(probeConversation!=null && TryParseTurnId(path,out convId)){
+                        var info=probeConversation(convId);
+                        if(ShouldAutoCloseByServerInfo(turn,mtime,utcNow,info)){
+                            TryCloseStaleTurn(path,mtime,json,false);
+                            continue;
+                        }
                     }
-                }
-                count++;
+                    count++;
+                }catch(IOException){}catch(UnauthorizedAccessException){}
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}
         return count;

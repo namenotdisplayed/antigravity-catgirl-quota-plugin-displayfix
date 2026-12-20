@@ -32,10 +32,11 @@ internal sealed class MascotMedia {
     ImageSource idleImage,pressedImage,lowImage,dozeImage,blinkImage,quoteExpressionImage;
     bool lowLoaded,dozeLoaded,blinkLoaded;
     string currentSkinImageName,quoteExpressionSuffix;
-    bool isPressed,isLowWeekly,isBlinking,isDozing;
+    bool isPressed,isLowWeekly,isBlinking,isDozing,isWorking;
     internal bool IsLowWeekly {get{return isLowWeekly;}}
     internal bool IsDozing {get{return isDozing;}}
     internal bool IsBlinking {get{return isBlinking;}}
+    internal bool IsWorking {get{return isWorking;}}
     internal bool IsClaudeSkin {get{return selectedCustomKey==null && string.Equals(currentSkinImageName,"claude.png",StringComparison.OrdinalIgnoreCase);}}
     readonly Stretch defaultStretch;
     readonly string defaultSound,defaultPressSound;
@@ -44,10 +45,61 @@ internal sealed class MascotMedia {
     readonly Dictionary<string,CustomSkinInfo> customSkins=new Dictionary<string,CustomSkinInfo>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,ImageSource> customIdleCache=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,ImageSource> customPressedCache=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
+    static readonly List<CustomSkinShow> EmptyShows=new List<CustomSkinShow>();
+    readonly Dictionary<string,ImageSource[]> customIdleFramesCache=new Dictionary<string,ImageSource[]>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,ImageSource[]> customLowFramesCache=new Dictionary<string,ImageSource[]>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,ImageSource[]> customWorkingFramesCache=new Dictionary<string,ImageSource[]>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string,ImageSource[]> builtInCrawlerFramesCache=new Dictionary<string,ImageSource[]>(StringComparer.OrdinalIgnoreCase);
     string customSkinsDir;
     string selectedCustomKey;
+    CustomSkinInfo activeCustomSkin;
+    bool crawlerMode,activeBuiltInCrawler,forcePortraitRefresh;
+    string activeBuiltInCrawlerFile;
+    ImageSource[] activeIdleFrames,activeLowFrames,activeWorkingFrames,activeShowFrames;
+    CustomSkinShow activeShow;
+    string activeShowId;
+    int animFrameIndex;
     Profile selected;
     Profile selectedPortrait;
+    internal bool IsCrawlerMode {get{return crawlerMode;}}
+    internal bool IsPatrolSkin {get{return (activeCustomSkin!=null && activeCustomSkin.Patrol) || activeBuiltInCrawler;}}
+    internal bool PatrolFacesLeft {get{return activeCustomSkin!=null?activeCustomSkin.FacesLeft:activeBuiltInCrawler;}}
+    internal double PatrolBaseSpeed {get{return activeCustomSkin!=null && activeCustomSkin.PatrolSpeed>0?activeCustomSkin.PatrolSpeed:65.0;}}
+    internal bool HasWorkingSprite {get{return activeWorkingFrames!=null && activeWorkingFrames.Length>0;}}
+    internal List<CustomSkinShow> ActiveSkinShows {get{return activeCustomSkin!=null && activeCustomSkin.Shows!=null?activeCustomSkin.Shows:EmptyShows;}}
+    internal string ActiveShowId {get{return activeShowId;}}
+    internal bool IsPlayingShow {get{return activeShowFrames!=null && activeShowFrames.Length>0;}}
+    internal double ActiveShowScale {get{return IsPlayingShow && activeShow!=null && activeShow.Scale>0?activeShow.Scale:1.0;}}
+    internal double ActiveShowHitboxInset {get{return IsPlayingShow && activeShow!=null && activeShow.HitboxInset>0?activeShow.HitboxInset:0.0;}}
+    internal double ActiveShowAspect {
+        get{
+            if(!IsPlayingShow || activeShowFrames==null || activeShowFrames.Length==0)return 0;
+            var bmp=activeShowFrames[0] as BitmapSource;
+            if(bmp!=null && bmp.PixelWidth>0 && bmp.PixelHeight>0)return (double)bmp.PixelWidth/bmp.PixelHeight;
+            var src=activeShowFrames[0];
+            return (src!=null && src.Width>0 && src.Height>0)?(src.Width/src.Height):0;
+        }
+    }
+    internal int SpriteAnimationFps {
+        get{
+            if(activeShow!=null && activeShowFrames!=null && activeShowFrames.Length>1)
+                return Math.Max(1,activeShow.Fps);
+            if(isWorking && activeWorkingFrames!=null && activeWorkingFrames.Length>1 && activeCustomSkin!=null && activeCustomSkin.WorkingFps>0)
+                return activeCustomSkin.WorkingFps;
+            if(activeCustomSkin!=null && activeCustomSkin.IsAnimated){
+                var cur=CurrentAnimFrames();
+                if(cur!=null && cur.Length>1)return Math.Max(1,activeCustomSkin.Fps);
+            }
+            if(activeBuiltInCrawler)return 12;
+            return 0;
+        }
+    }
+    internal bool HasSpriteAnimation {
+        get{
+            var frames=CurrentAnimFrames();
+            return frames!=null && frames.Length>1;
+        }
+    }
     internal string CustomSkinsDir {get{return customSkinsDir;}}
     internal List<CustomSkinInfo> CustomSkinList {
         get{
@@ -169,7 +221,7 @@ internal sealed class MascotMedia {
     void EnsureLowImageLoaded(){
         if(lowLoaded)return;
         lowLoaded=true;
-        if(selectedCustomKey!=null){lowImage=null;return;}
+        if(selectedCustomKey!=null || activeBuiltInCrawler){lowImage=null;return;}
         if(ReferenceEquals(idleImage,defaultImage)){
             if(!defaultLowLoaded){
                 defaultLowLoaded=true;
@@ -183,7 +235,7 @@ internal sealed class MascotMedia {
     void EnsureDozeImageLoaded(){
         if(dozeLoaded)return;
         dozeLoaded=true;
-        if(selectedCustomKey!=null){dozeImage=null;return;}
+        if(selectedCustomKey!=null || activeBuiltInCrawler){dozeImage=null;return;}
         if(ReferenceEquals(idleImage,defaultImage)){
             if(!defaultDozeLoaded){
                 defaultDozeLoaded=true;
@@ -197,7 +249,7 @@ internal sealed class MascotMedia {
     void EnsureBlinkImageLoaded(){
         if(blinkLoaded)return;
         blinkLoaded=true;
-        if(selectedCustomKey!=null){blinkImage=null;return;}
+        if(selectedCustomKey!=null || activeBuiltInCrawler){blinkImage=null;return;}
         if(ReferenceEquals(idleImage,defaultImage)){
             if(!defaultBlinkLoaded){
                 defaultBlinkLoaded=true;
@@ -218,22 +270,56 @@ internal sealed class MascotMedia {
         EnsureBlinkImageLoaded();
         return blinkImage!=null;
     }
+    ImageSource[] CurrentAnimFrames(){
+        if(activeShowFrames!=null && activeShowFrames.Length>0)return activeShowFrames;
+        if(isWorking && activeWorkingFrames!=null && activeWorkingFrames.Length>0)return activeWorkingFrames;
+        if(isLowWeekly && activeLowFrames!=null && activeLowFrames.Length>0)return activeLowFrames;
+        if(activeIdleFrames!=null && activeIdleFrames.Length>0)return activeIdleFrames;
+        return null;
+    }
+    ImageSource CurrentIdleFrame(){
+        if(activeIdleFrames!=null && activeIdleFrames.Length>0)
+            return activeIdleFrames[animFrameIndex%activeIdleFrames.Length];
+        return idleImage;
+    }
+    internal void AdvanceSpriteFrame(){
+        var frames=CurrentAnimFrames();
+        if(frames==null || frames.Length<=1)return;
+        animFrameIndex=(animFrameIndex+1)%frames.Length;
+        UpdatePortraitSource();
+    }
+    internal void SetSpriteFrameIndex(long index){
+        var frames=CurrentAnimFrames();
+        if(frames==null || frames.Length<=1)return;
+        int next=(int)(((index%frames.Length)+frames.Length)%frames.Length);
+        if(next==animFrameIndex)return;
+        animFrameIndex=next;
+        UpdatePortraitSource();
+    }
     void UpdatePortraitSource(){
-        if(isPressed){
-            portrait.Source=pressedImage??idleImage;
+        if(isPressed && pressedImage!=null){
+            portrait.Source=pressedImage;
         }else if(quoteExpressionImage!=null){
             portrait.Source=quoteExpressionImage;
+        }else if(activeShowFrames!=null && activeShowFrames.Length>0){
+            portrait.Source=activeShowFrames[animFrameIndex%activeShowFrames.Length];
+        }else if(isWorking && activeWorkingFrames!=null && activeWorkingFrames.Length>0){
+            portrait.Source=activeWorkingFrames[animFrameIndex%activeWorkingFrames.Length];
         }else if(isLowWeekly){
-            EnsureLowImageLoaded();
-            portrait.Source=lowImage??idleImage;
+            if(activeLowFrames!=null && activeLowFrames.Length>0){
+                portrait.Source=activeLowFrames[animFrameIndex%activeLowFrames.Length];
+            }else{
+                EnsureLowImageLoaded();
+                portrait.Source=lowImage??CurrentIdleFrame();
+            }
         }else if(isDozing){
             EnsureDozeImageLoaded();
-            portrait.Source=dozeImage??idleImage;
+            portrait.Source=dozeImage??CurrentIdleFrame();
         }else if(isBlinking){
             EnsureBlinkImageLoaded();
-            portrait.Source=blinkImage??idleImage;
+            portrait.Source=blinkImage??CurrentIdleFrame();
         }else{
-            portrait.Source=idleImage;
+            portrait.Source=CurrentIdleFrame();
         }
     }
     internal void SetQuoteExpression(string suffix){
@@ -262,6 +348,43 @@ internal sealed class MascotMedia {
         isDozing=dozing;
         UpdatePortraitSource();
     }
+    internal void SetWorking(bool working){
+        if(isWorking==working)return;
+        isWorking=working;
+        animFrameIndex=0;
+        UpdatePortraitSource();
+    }
+    internal void SetActiveShow(string showId){
+        if(string.IsNullOrWhiteSpace(showId) || activeCustomSkin==null || activeCustomSkin.Shows==null){
+            if(activeShowId==null && activeShowFrames==null)return;
+            activeShowId=null;activeShow=null;activeShowFrames=null;
+            animFrameIndex=0;
+            UpdatePortraitSource();
+            return;
+        }
+        showId=showId.Trim();
+        if(string.Equals(activeShowId,showId,StringComparison.OrdinalIgnoreCase) && activeShowFrames!=null && activeShowFrames.Length>0)return;
+        CustomSkinShow found=null;
+        foreach(var s in activeCustomSkin.Shows){
+            if(string.Equals(s.Id,showId,StringComparison.OrdinalIgnoreCase)){found=s;break;}
+        }
+        if(found==null){
+            activeShowId=null;activeShow=null;activeShowFrames=null;
+            animFrameIndex=0;
+            UpdatePortraitSource();
+            return;
+        }
+        // Release previous show frames first so only one HD showcase strip is resident in RAM at a time.
+        activeShowId=null;activeShow=null;activeShowFrames=null;
+        var frames=CustomSkins.LoadSpriteFrames(found.FilePath,found.Frames);
+        if(frames!=null && frames.Length>0){
+            activeShowId=found.Id;
+            activeShow=found;
+            activeShowFrames=frames;
+        }
+        animFrameIndex=0;
+        UpdatePortraitSource();
+    }
     Profile ProfileFor(string modelId){
         Profile profile=null;
         if(!string.IsNullOrWhiteSpace(modelId)){
@@ -283,21 +406,102 @@ internal sealed class MascotMedia {
         customSkins.Clear();
         customIdleCache.Clear();
         customPressedCache.Clear();
+        customIdleFramesCache.Clear();
+        customLowFramesCache.Clear();
+        customWorkingFramesCache.Clear();
         selectedCustomKey=null;
+        activeCustomSkin=null;
+        activeBuiltInCrawler=false;
+        activeBuiltInCrawlerFile=null;
+        forcePortraitRefresh=true;
+        activeIdleFrames=null;
+        activeLowFrames=null;
+        activeWorkingFrames=null;
+        activeShowFrames=null;
+        activeShow=null;
+        activeShowId=null;
+        animFrameIndex=0;
+        string bundledDir=Path.Combine(folder,"skins");
+        if(Directory.Exists(bundledDir)){
+            foreach(var info in CustomSkins.LoadAll(bundledDir)){
+                info.IsBundled=true;
+                customSkins[info.Key]=info;
+            }
+        }
         if(string.IsNullOrWhiteSpace(skinsDir))return;
         foreach(var info in CustomSkins.LoadAll(skinsDir)){
+            info.IsBundled=false;
             customSkins[info.Key]=info;
         }
+    }
+    internal void SetCrawlerMode(bool enabled){
+        crawlerMode=enabled;
+    }
+    internal bool IsPatrolCustomSkin(string key){
+        if(string.IsNullOrWhiteSpace(key))return false;
+        CustomSkinInfo info;
+        return customSkins.TryGetValue(key,out info) && info.Patrol;
     }
     internal bool HasCustomSkin(string key){
         return !string.IsNullOrWhiteSpace(key) && customSkins.ContainsKey(key);
     }
-    bool TryLoadCustomImages(CustomSkinInfo info,out ImageSource idle,out ImageSource pressed){
-        idle=null;pressed=null;
+    bool TryLoadBuiltInCrawlerFrames(string imageName,out string resolvedFile,out ImageSource[] frames){
+        resolvedFile=null;frames=null;
+        string candidate=string.IsNullOrWhiteSpace(imageName)?null:Path.ChangeExtension(imageName,".crawler.png");
+        string path=AssetPath(candidate,".png");
+        if(path==null){
+            candidate=Path.ChangeExtension(defaultImageName,".crawler.png");
+            path=AssetPath(candidate,".png");
+        }
+        if(path==null)return false;
+        if(builtInCrawlerFramesCache.TryGetValue(path,out frames) && frames!=null && frames.Length>0){
+            resolvedFile=path;
+            return true;
+        }
+        frames=CustomSkins.LoadSpriteFrames(path,3);
+        if(frames==null || frames.Length==0)return false;
+        builtInCrawlerFramesCache[path]=frames;
+        resolvedFile=path;
+        return true;
+    }
+    bool TryLoadCustomImages(CustomSkinInfo info,out ImageSource idle,out ImageSource pressed,out ImageSource[] idleFrames,out ImageSource[] lowFrames,out ImageSource[] workingFrames){
+        idle=null;pressed=null;idleFrames=null;lowFrames=null;workingFrames=null;
         if(info==null)return false;
         if(customIdleCache.TryGetValue(info.Key,out idle)){
             customPressedCache.TryGetValue(info.Key,out pressed);
+            customIdleFramesCache.TryGetValue(info.Key,out idleFrames);
+            customLowFramesCache.TryGetValue(info.Key,out lowFrames);
+            customWorkingFramesCache.TryGetValue(info.Key,out workingFrames);
             return idle!=null;
+        }
+        if(info.IdleFrames>1){
+            idleFrames=CustomSkins.LoadSpriteFrames(info.IdlePath,info.IdleFrames);
+            if(idleFrames==null || idleFrames.Length==0)return false;
+            idle=idleFrames[0];
+            if(!string.IsNullOrWhiteSpace(info.PressedPath)){
+                var pf=CustomSkins.LoadSpriteFrames(info.PressedPath,1);
+                if(pf!=null && pf.Length>0)pressed=pf[0];
+            }
+            if(!string.IsNullOrWhiteSpace(info.LowPath)){
+                lowFrames=CustomSkins.LoadSpriteFrames(info.LowPath,Math.Max(1,info.LowFrames));
+            }
+            if(!string.IsNullOrWhiteSpace(info.WorkingPath)){
+                workingFrames=CustomSkins.LoadSpriteFrames(info.WorkingPath,Math.Max(1,info.WorkingFrames));
+            }
+            if(customIdleCache.Count>=4 && !customIdleCache.ContainsKey(info.Key)){
+            // Cap resident animated custom skin bitmaps so switching skins never leaks unbounded RAM.
+            customIdleCache.Clear();
+            customPressedCache.Clear();
+            customIdleFramesCache.Clear();
+            customLowFramesCache.Clear();
+            customWorkingFramesCache.Clear();
+        }
+        customIdleCache[info.Key]=idle;
+            customPressedCache[info.Key]=pressed;
+            customIdleFramesCache[info.Key]=idleFrames;
+            customLowFramesCache[info.Key]=lowFrames;
+            customWorkingFramesCache[info.Key]=workingFrames;
+            return true;
         }
         BitmapSource croppedIdle,croppedPressed;
         int sw,sh;Int32Rect crop;
@@ -306,8 +510,25 @@ internal sealed class MascotMedia {
         info.CroppedWidth=croppedIdle.PixelWidth;info.CroppedHeight=croppedIdle.PixelHeight;
         idle=croppedIdle;
         pressed=croppedPressed;
+        if(!string.IsNullOrWhiteSpace(info.LowPath)){
+            lowFrames=CustomSkins.LoadSpriteFrames(info.LowPath,Math.Max(1,info.LowFrames));
+        }
+        if(!string.IsNullOrWhiteSpace(info.WorkingPath)){
+            workingFrames=CustomSkins.LoadSpriteFrames(info.WorkingPath,Math.Max(1,info.WorkingFrames));
+        }
+        if(customIdleCache.Count>=4 && !customIdleCache.ContainsKey(info.Key)){
+            // Cap resident animated custom skin bitmaps so switching skins never leaks unbounded RAM.
+            customIdleCache.Clear();
+            customPressedCache.Clear();
+            customIdleFramesCache.Clear();
+            customLowFramesCache.Clear();
+            customWorkingFramesCache.Clear();
+        }
         customIdleCache[info.Key]=idle;
         customPressedCache[info.Key]=pressed;
+        customIdleFramesCache[info.Key]=null;
+        customLowFramesCache[info.Key]=lowFrames;
+        customWorkingFramesCache[info.Key]=workingFrames;
         return true;
     }
     internal void Select(string modelId,string pinnedName=null){
@@ -318,15 +539,25 @@ internal sealed class MascotMedia {
         if(customSkin!=null){
             if(!string.Equals(selectedCustomKey,customSkin.Key,StringComparison.OrdinalIgnoreCase)){
                 ImageSource cIdle,cPressed;
-                if(TryLoadCustomImages(customSkin,out cIdle,out cPressed)){
+                ImageSource[] cIdleFrames,cLowFrames,cWorkingFrames;
+                if(TryLoadCustomImages(customSkin,out cIdle,out cPressed,out cIdleFrames,out cLowFrames,out cWorkingFrames)){
                     idleImage=cIdle;
-                    pressedImage=cPressed??cIdle;
-                    lowImage=null;lowLoaded=true;
+                    pressedImage=cPressed;
+                    activeIdleFrames=cIdleFrames;
+                    activeLowFrames=cLowFrames;
+                    activeWorkingFrames=cWorkingFrames;
+                    activeShowFrames=null;activeShow=null;activeShowId=null;
+                    activeCustomSkin=customSkin;
+                    activeBuiltInCrawler=false;
+                    activeBuiltInCrawlerFile=null;
+                    animFrameIndex=0;
+                    lowImage=(cLowFrames!=null && cLowFrames.Length>0)?cLowFrames[0]:null;lowLoaded=true;
                     dozeImage=null;dozeLoaded=true;
                     blinkImage=null;blinkLoaded=true;
                     quoteExpressionSuffix=null;quoteExpressionImage=null;
                     currentSkinImageName=null;
                     selectedCustomKey=customSkin.Key;
+                    forcePortraitRefresh=false;
                     selectedPortrait=null;
                     portrait.Stretch=Stretch.Uniform;
                     UpdatePortraitSource();
@@ -336,12 +567,54 @@ internal sealed class MascotMedia {
             }
         }
         if(customSkin==null){
-            var skin=pinnedName==null?profile:(pinnedName=="Gemini"?null:ProfileFor(pinnedName));
-            if(selectedCustomKey!=null || skin!=selectedPortrait){
+            var skin=pinnedName==null?profile:(string.Equals(pinnedName,"Gemini",StringComparison.OrdinalIgnoreCase)?null:ProfileFor(pinnedName));
+            bool usedBuiltInCrawler=false;
+            if(crawlerMode){
+                string targetName=(skin==null || string.IsNullOrWhiteSpace(skin.Image))?defaultImageName:skin.Image;
+                string resolvedCrawler;
+                ImageSource[] crawlerFrames;
+                if(TryLoadBuiltInCrawlerFrames(targetName,out resolvedCrawler,out crawlerFrames)){
+                    usedBuiltInCrawler=true;
+                    if(forcePortraitRefresh || selectedCustomKey!=null || !activeBuiltInCrawler || !string.Equals(activeBuiltInCrawlerFile,resolvedCrawler,StringComparison.OrdinalIgnoreCase)){
+                        idleImage=crawlerFrames[0];
+                        pressedImage=null;
+                        activeIdleFrames=crawlerFrames;
+                        activeLowFrames=null;
+                        activeWorkingFrames=null;
+                        activeShowFrames=null;activeShow=null;activeShowId=null;
+                        activeCustomSkin=null;
+                        selectedCustomKey=null;
+                        activeBuiltInCrawler=true;
+                        activeBuiltInCrawlerFile=resolvedCrawler;
+                        forcePortraitRefresh=false;
+                        currentSkinImageName=null;
+                        animFrameIndex=0;
+                        lowImage=null;lowLoaded=true;
+                        dozeImage=null;dozeLoaded=true;
+                        blinkImage=null;blinkLoaded=true;
+                        quoteExpressionSuffix=null;quoteExpressionImage=null;
+                        portrait.Stretch=Stretch.Uniform;
+                        selectedPortrait=skin;
+                        UpdatePortraitSource();
+                    }else{
+                        selectedPortrait=skin;
+                    }
+                }
+            }
+            if(!usedBuiltInCrawler && (forcePortraitRefresh || selectedCustomKey!=null || activeBuiltInCrawler || skin!=selectedPortrait)){
                 var image=skin==null?null:ReadImage(skin.Image);
                 idleImage=image??defaultImage;
                 currentSkinImageName=image==null?defaultImageName:skin.Image;
                 pressedImage=image==null?defaultPressedImage:ReadVariantImage(skin.Image,".pressed.png",image);
+                activeCustomSkin=null;
+                activeBuiltInCrawler=false;
+                activeBuiltInCrawlerFile=null;
+                forcePortraitRefresh=false;
+                activeIdleFrames=null;
+                activeLowFrames=null;
+                activeWorkingFrames=null;
+                activeShowFrames=null;activeShow=null;activeShowId=null;
+                animFrameIndex=0;
                 lowImage=null;lowLoaded=false;
                 dozeImage=null;dozeLoaded=false;
                 blinkImage=null;blinkLoaded=false;

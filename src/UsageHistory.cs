@@ -99,11 +99,16 @@ internal static class UsageHistory {
                     read+=n;
                 }
                 if(read<=0)return null;
-                string chunk=Encoding.UTF8.GetString(buf,0,read);
+                int skip=0;
+                if(len>take){
+                    // Avoid splitting a multi-byte UTF-8 character at the seek boundary.
+                    while(skip<read && skip<4 && (buf[skip]&0xC0)==0x80)skip++;
+                }
+                string chunk=Encoding.UTF8.GetString(buf,skip,read-skip);
                 var matches=ModelJsonPattern.Matches(chunk);
                 if(matches.Count>0)return FormatModelName(matches[matches.Count-1].Groups[1].Value);
             }
-        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}
+        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(NotSupportedException){}
         return null;
     }
 
@@ -136,16 +141,27 @@ internal static class UsageHistory {
             string dir=Path.GetDirectoryName(path);
             if(!string.IsNullOrEmpty(dir))Directory.CreateDirectory(dir);
             string line=new JavaScriptSerializer().Serialize(entry).Replace("\r"," ").Replace("\n"," ");
-            File.AppendAllText(path,line+"\r\n",Utf8NoBom);
+            bool needsLeadingNewline=false;
+            if(File.Exists(path)){
+                using(var check=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+                    if(check.Length>0){
+                        check.Seek(-1,SeekOrigin.End);
+                        int last=check.ReadByte();
+                        needsLeadingNewline=last!='\n' && last>=0;
+                    }
+                }
+            }
+            File.AppendAllText(path,(needsLeadingNewline?"\r\n":"")+line+"\r\n",Utf8NoBom);
             var info=new FileInfo(path);
             if(info.Exists && info.Length>CompactThresholdBytes)Compact(path,DateTimeOffset.UtcNow);
-        }catch(IOException){}catch(UnauthorizedAccessException){}
+        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(NotSupportedException){}catch(InvalidOperationException){}
     }
 
     internal static void Compact(string path,DateTimeOffset utcNow){
         if(string.IsNullOrEmpty(path) || !File.Exists(path))return;
         try{
-            var all=Load(path);
+            List<Entry> all;
+            if(!TryLoad(path,out all))return; // Never replace the ledger with empty data on a transient read error.
             var cutoff=utcNow.AddDays(-RetentionDays);
             var kept=new List<Entry>(Math.Min(all.Count,MaxRetainedEntries));
             foreach(var item in all){
@@ -156,15 +172,18 @@ internal static class UsageHistory {
             if(kept.Count>MaxRetainedEntries)kept=kept.Skip(kept.Count-MaxRetainedEntries).ToList();
             var json=new JavaScriptSerializer();
             var lines=new List<string>(kept.Count);
+            var byteCounts=new int[kept.Count];
             long totalBytes=0;
-            foreach(var item in kept){
-                string serialized=json.Serialize(item).Replace("\r"," ").Replace("\n"," ")+"\r\n";
+            for(int i=0;i<kept.Count;i++){
+                string serialized=json.Serialize(kept[i]).Replace("\r"," ").Replace("\n"," ")+"\r\n";
+                int bc=Utf8NoBom.GetByteCount(serialized);
                 lines.Add(serialized);
-                totalBytes+=Utf8NoBom.GetByteCount(serialized);
+                byteCounts[i]=bc;
+                totalBytes+=bc;
             }
             int drop=0;
             while(drop<lines.Count-1 && totalBytes>CompactTargetBytes){
-                totalBytes-=Utf8NoBom.GetByteCount(lines[drop]);
+                totalBytes-=byteCounts[drop];
                 drop++;
             }
             var sb=new StringBuilder((int)Math.Min(int.MaxValue,Math.Max(0L,totalBytes)));
@@ -173,13 +192,15 @@ internal static class UsageHistory {
             try{
                 File.WriteAllText(tmp,sb.ToString(),Utf8NoBom);
                 if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
-            }finally{if(File.Exists(tmp))File.Delete(tmp);}
-        }catch(IOException){}catch(UnauthorizedAccessException){}
+            }finally{
+                try{if(File.Exists(tmp))File.Delete(tmp);}catch(IOException){}catch(UnauthorizedAccessException){}
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(NotSupportedException){}catch(InvalidOperationException){}
     }
 
-    internal static List<Entry> Load(string path){
-        var list=new List<Entry>();
-        if(string.IsNullOrEmpty(path) || !File.Exists(path))return list;
+    internal static bool TryLoad(string path,out List<Entry> entries){
+        entries=new List<Entry>();
+        if(string.IsNullOrEmpty(path) || !File.Exists(path))return true;
         try{
             var json=new JavaScriptSerializer();
             using(var fs=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -189,11 +210,20 @@ internal static class UsageHistory {
                     if(string.IsNullOrWhiteSpace(line))continue;
                     try{
                         var item=json.Deserialize<Entry>(line);
-                        if(item!=null && !string.IsNullOrEmpty(item.TimestampUtc))list.Add(item);
+                        if(item!=null && !string.IsNullOrEmpty(item.TimestampUtc))entries.Add(item);
                     }catch(ArgumentException){}catch(InvalidOperationException){}
                 }
             }
-        }catch(IOException){}catch(UnauthorizedAccessException){}
+            return true;
+        }catch(IOException){entries=new List<Entry>();return false;}
+        catch(UnauthorizedAccessException){entries=new List<Entry>();return false;}
+        catch(ArgumentException){entries=new List<Entry>();return false;}
+        catch(NotSupportedException){entries=new List<Entry>();return false;}
+    }
+
+    internal static List<Entry> Load(string path){
+        List<Entry> list;
+        TryLoad(path,out list);
         return list;
     }
 
@@ -234,7 +264,9 @@ internal static class UsageHistory {
             if(entry==null)continue;
             DateTimeOffset ts;
             if(!Quota.TryReset(entry.TimestampUtc,out ts))continue;
-            DateTime localDay=ts.ToOffset(nowLocal.Offset).Date;
+            DateTime localDay;
+            try{localDay=TimeZoneInfo.ConvertTime(ts,TimeZoneInfo.Local).Date;}
+            catch(ArgumentOutOfRangeException){continue;}
 
             decimal entry5h=0m,entryWk=0m;
             decimal gem5h=0m,gemWk=0m,tp5h=0m,tpWk=0m;

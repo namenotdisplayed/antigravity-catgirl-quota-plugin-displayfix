@@ -79,7 +79,15 @@ internal sealed class BalanceCard : StackPanel {
 
     static double VisualUnits(string text){
         double sum=0;
-        foreach(char ch in text)sum+=ch<=0x00FF?0.5:1.0;
+        for(int i=0;i<text.Length;i++){
+            char ch=text[i];
+            if(char.IsHighSurrogate(ch) && i+1<text.Length && char.IsLowSurrogate(text[i+1])){
+                sum+=1.0;
+                i++;
+                continue;
+            }
+            sum+=ch<=0x00FF?0.5:1.0;
+        }
         return sum;
     }
 
@@ -118,16 +126,19 @@ internal sealed class BalanceCard : StackPanel {
         // 2. For medium quotes (<=14 units), split evenly into 2 balanced lines.
         if(totalUnits<=14.5){
             int cut=s.Length/2;
-            while(cut>2 && cut<s.Length && IsTrailingPunctuation(s[cut]))cut--;
+            while(cut>2 && cut<s.Length && (IsTrailingPunctuation(s[cut]) || char.IsLowSurrogate(s[cut])))cut--;
             if(cut<=1 || cut>=s.Length)cut=s.Length/2;
+            if(cut>0 && cut<s.Length && char.IsLowSurrogate(s[cut]))cut--;
             return new[]{s.Substring(0,cut).TrimEnd(),s.Substring(cut).TrimStart()};
         }
 
         // 3. For longer custom quotes, split evenly into 3 balanced lines.
         int step=(s.Length+2)/3;
         int c1=step,c2=Math.Min(s.Length-1,step*2);
-        while(c1>2 && c1<s.Length && IsTrailingPunctuation(s[c1]))c1--;
-        while(c2>c1+1 && c2<s.Length && IsTrailingPunctuation(s[c2]))c2--;
+        while(c1>2 && c1<s.Length && (IsTrailingPunctuation(s[c1]) || char.IsLowSurrogate(s[c1])))c1--;
+        if(c1>0 && c1<s.Length && char.IsLowSurrogate(s[c1]))c1--;
+        while(c2>c1+1 && c2<s.Length && (IsTrailingPunctuation(s[c2]) || char.IsLowSurrogate(s[c2])))c2--;
+        if(c2>c1+1 && c2<s.Length && char.IsLowSurrogate(s[c2]))c2--;
         var parts=new List<string>(3);
         if(c1>0)parts.Add(s.Substring(0,c1).Trim());
         if(c2>c1)parts.Add(s.Substring(c1,c2-c1).Trim());
@@ -200,7 +211,7 @@ internal sealed class BalanceCard : StackPanel {
     }
 
     internal void UpdateCountdowns(DateTimeOffset now){
-        if(countdowns.Count==0 || now<nextUpdate)return;
+        if(countdowns.Count==0 || (now<nextUpdate && now>=nextUpdate.AddSeconds(-2)))return;
         nextUpdate=now.AddSeconds(1);
         foreach(var item in countdowns){
             var text=item.Prefix+Remaining(item.Reset-now);
@@ -715,6 +726,7 @@ internal sealed class BalanceCard : StackPanel {
     internal void SelectGroup(int index){
         if(tabGroups==null || tabGroups.Count==0 || tabBodyHost==null)return;
         int wrapped=((index%tabGroups.Count)+tabGroups.Count)%tabGroups.Count;
+        if(wrapped==SelectedGroupIndex && tabBodyHost.Children.Count>0)return;
         SelectedGroupIndex=wrapped;
         for(int i=0;i<tabPills.Count;i++){
             bool active=i==wrapped;
@@ -799,6 +811,7 @@ internal sealed class BalanceCard : StackPanel {
         list.Children.Add(list.tabBodyHost);
         list.Background=Brushes.Transparent; // Enable mouse wheel hit-testing across full card area.
         list.PreviewMouseWheel+=(s,e)=>{
+            if(e.Delta==0)return;
             e.Handled=true;
             list.SelectGroup(list.SelectedGroupIndex+(e.Delta<0?1:-1));
         };

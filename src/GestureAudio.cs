@@ -35,19 +35,36 @@ internal sealed class GestureAudio : IDisposable {
         }
     }
     void Drain(object state){
-        while(true){
-            Tuple<string,string> clip=null;
-            int current;
-            lock(clips){
-                current=gesture;
-                if(resetPending){resetPending=false;}
-                else if(clips.Count>0){clip=clips.Dequeue();}
-                else{running=false;if(closed && output!=null)output.Dispose();return;}
+        try{
+            while(true){
+                Tuple<string,string> clip=null;
+                int current;
+                lock(clips){
+                    current=gesture;
+                    if(resetPending){resetPending=false;}
+                    else if(clips.Count>0){clip=clips.Dequeue();}
+                    else{running=false;if(closed && output!=null)output.Dispose();return;}
+                }
+                if(clip==null){
+                    try{reset();}catch(Exception ex){ErrorLog.Write("GestureAudio.Reset",ex);}
+                    continue;
+                }
+                Func<bool> cancelled=()=>current!=gesture;
+                try{
+                    if(!cancelled() && !play(clip.Item1,cancelled) && clip.Item2!=null &&
+                       !string.Equals(clip.Item2,clip.Item1,StringComparison.OrdinalIgnoreCase) && !cancelled())
+                        play(clip.Item2,cancelled);
+                }catch(Exception ex){
+                    ErrorLog.Write("GestureAudio.Play",ex);
+                }
             }
-            if(clip==null){reset();continue;}
-            Func<bool> cancelled=()=>current!=gesture;
-            if(!cancelled() && !play(clip.Item1,cancelled) && clip.Item2!=null && clip.Item2!=clip.Item1 && !cancelled())
-                play(clip.Item2,cancelled);
+        }finally{
+            lock(clips){
+                if(running){
+                    running=false;
+                    if(closed && output!=null)output.Dispose();
+                }
+            }
         }
     }
     public void Dispose(){lock(clips){if(closed)return;closed=true;gesture++;resetPending=false;clips.Clear();if(!running && output!=null)output.Dispose();}}

@@ -9,6 +9,7 @@ internal sealed class ModelSelectorEvents {
     Task changes=Task.FromResult(0);
     AutomationElement root;
     AutomationPropertyChangedEventHandler handler;
+    int watchVersion;
 
     internal static string ModelName(string label){
         const string prefix="Select model, current:";
@@ -27,15 +28,17 @@ internal sealed class ModelSelectorEvents {
         return rest;
     }
     internal Task Watch(IntPtr window,Action<string> changed){
+        int myVersion=System.Threading.Interlocked.Increment(ref watchVersion);
         changes=changes.ContinueWith(previous=>{
             if(root!=null){
                 try{Automation.RemoveAutomationPropertyChangedEventHandler(root,handler);}
                 catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(COMException){}
                 root=null;handler=null;
             }
-            if(window==IntPtr.Zero)return;
+            if(window==IntPtr.Zero || myVersion!=System.Threading.Volatile.Read(ref watchVersion))return;
             try{
                 var target=AutomationElement.FromHandle(window);
+                if(target==null || myVersion!=System.Threading.Volatile.Read(ref watchVersion))return;
                 AutomationPropertyChangedEventHandler listener=(sender,e)=>{
                     string name=ModelName(e.NewValue as string);
                     if(string.IsNullOrWhiteSpace(name))return;
@@ -52,6 +55,7 @@ internal sealed class ModelSelectorEvents {
                     TreeScope.Descendants,listener,AutomationElement.NameProperty);
                 root=target;handler=listener;
             }catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(ArgumentException){}catch(COMException){}
+            catch(Exception ex){ErrorLog.Write("ModelSelectorEvents.Watch",ex);}
         },TaskScheduler.Default);
         return changes;
     }
