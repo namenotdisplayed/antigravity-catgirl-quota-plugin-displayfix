@@ -398,6 +398,14 @@ internal sealed class MascotMedia {
                 models.TryGetValue("Claude娘",out profile);
                 if(profile==null)models.TryGetValue("Claude",out profile);
             }
+            if(profile==null){
+                // The host label format varies ("Gemini 4 Carbon", "Gemini Carbon", "Gemini 4 Hydrogen Tiered"...),
+                // so fall back to matching any word of the label against the character names.
+                foreach(string word in name.Split(new[]{' ','(',')','-','_',','},StringSplitOptions.RemoveEmptyEntries)){
+                    Profile hit;
+                    if(models.TryGetValue(word,out hit) && hit!=null){profile=hit;break;}
+                }
+            }
         }
         return profile;
     }

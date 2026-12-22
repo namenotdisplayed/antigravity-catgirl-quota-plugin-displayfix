@@ -8,6 +8,7 @@
 > 3. **修复 Orchestrator 模式下无法跟随切换立绘**：剥离 `Orchestrator ` 前缀（如 `Orchestrator Gemini 4 Carbon Low`）。
 > 4. **Claude娘 专属语录与捂嘴表情**：Claude娘 形象下随机语录使用独立列表（默认「好模型...」「臭外地的」「你是中国人，对吧？」「侬身榔相耶股中国宁密道」），抽到「侬身榔相耶股中国宁密道」时立绘切换为捂嘴瞪眼表情 `assets/claude.cover.png`；可在 设置中心 → 音效与语录 → Claude 专属语录 中增删与恢复默认，保存在 `%LOCALAPPDATA%\QuotaBuddy\claude-quotes.txt`。早期自制 Claude 立绘已归档至 `archive/claude-custom/`。
 > 5. **修复上游 v0.8.3 的资源缺陷**：① Gemini（`character-sheet.doze.png`）与 Argon（`argon.doze.png`）打瞌睡立绘的胸口白衣服被误抠成透明，深色窗口下显示为黑色；② Argon 清醒立绘的轮廓 `argon.clip` 漏掉了胸口白衬衫和夹克翻领白色镶边（`argon.png` 及其按压/低额度/眨眼表情共用该轮廓，一并修复）。
+> 6. **兼容宿主新的模型名格式**：Antigravity 的模型按钮文字已从 `Gemini 4 Hydrogen Medium` 变为 `Gemini Hydrogen Medium`（去掉了 `4`），导致 Hydrogen / Carbon / Argon 无法跟随切换立绘；现在按名称中的角色词（Hydrogen / Carbon / Argon / Claude）匹配，不再依赖固定前缀（[src/MascotMedia.cs](src/MascotMedia.cs)）。
 
 一只住在 Google Antigravity 桌面窗口边缘的猫猫。点它就能在气泡中查看套餐的五小时和每周剩余额度（多模型分组支持胶囊页签点按 / 滚轮切换）、单轮对话消耗与重置倒计时，右键一级菜单可直接切换形态（**好女孩 / ！？区区？！**）、拖动滑块实时调整大小，或打开「用量账本与趋势」查看近 7 天消耗柱状图与模型耗额排行；内置 Gemini / Hydrogen / Carbon / Argon / Claude娘 5 位全表情角色与 Gemini 本体区形态（四边贴墙与绕窗口整圈爬行），周额度低于 15% 时自动切换**「傻化」失神流口水表情**；支持**官方 / 提前每周额度重置提醒**、**黑体粗体自适应椭圆语录排版**、**边缘迷你探头模式**、**零门槛自定义 PNG / 动态精灵表皮肤包（自动 Alpha 裁切）**、**多会话并发感知与待审批窗口一键切窗**以及**统一深浅设置中心**；拖动换边支持二维纸片翻转动画，AI 干活时轻轻呼吸陪伴，需要审批、额度满血或收到每周重置时在 Windows 右下角弹出原生通知，还支持 Agent 通过 MCP 主动让猫猫报喜或读取余额。
 
